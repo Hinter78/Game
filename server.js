@@ -1,1382 +1,2183 @@
-const express = require('express');
-const http = require('http');
-const crypto = require('crypto');
-const fs = require('fs');
-const path = require('path');
-const { WebSocketServer } = require('ws');
+const express = require("express");
+const http = require("http");
+const fs = require("fs");
+const path = require("path");
+const crypto = require("crypto");
+const bcrypt = require("bcryptjs");
+const { Pool } = require("pg");
+const { WebSocketServer } = require("ws");
 
+// ---- secrets now live in Render, not in this file ----
+const HUNTER_CODE = process.env.OWNER_CODE || "";
+const DEFAULT_ROOM3 = process.env.ROOM3_CODE || "1201";
+
+// ---- database ----
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: process.env.DATABASE_URL && process.env.DATABASE_URL.includes("render.com") ? { rejectUnauthorized: false } : false
+});
+
+async function setupDatabase() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id SERIAL PRIMARY KEY,
+      username TEXT NOT NULL,
+      username_lower TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      birthday DATE NOT NULL,
+      email TEXT,
+      bio TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'online',
+      account_status TEXT NOT NULL DEFAULT 'active',
+      auto_connect BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      last_seen TIMESTAMPTZ
+    );
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS audit_log (
+      id SERIAL PRIMARY KEY,
+      actor TEXT NOT NULL,
+      action TEXT NOT NULL,
+      detail TEXT,
+      at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+}
+
+// ---- small helpers ----
+function hashToken(t) { return crypto.createHash("sha256").update(t).digest("hex"); }
+
+function parseCookies(req) {
+  const out = {};
+  String(req.headers.cookie || "").split(";").forEach((p) => {
+    const i = p.indexOf("=");
+    if (i > -1) out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim());
+  });
+  return out;
+}
+
+function setSessionCookie(res, token) {
+  const maxAge = 60 * 60 * 24 * 60;
+  res.setHeader("Set-Cookie", "fc_session=" + token + "; HttpOnly; Path=/; SameSite=Lax; Max-Age=" + maxAge + (process.env.NODE_ENV === "production" || process.env.RENDER ? "; Secure" : ""));
+}
+function clearSessionCookie(res) {
+  res.setHeader("Set-Cookie", "fc_session=; HttpOnly; Path=/; SameSite=Lax; Max-Age=0");
+}
+
+async function createSession(userId) {
+  const token = crypto.randomBytes(32).toString("hex");
+  await pool.query("INSERT INTO sessions (token_hash, user_id, expires_at) VALUES ($1, $2, NOW() + INTERVAL '60 days')", [hashToken(token), userId]);
+  return token;
+}
+
+async function userFromRequest(req) {
+  const token = parseCookies(req).fc_session;
+  if (!token) return null;
+  const r = await pool.query(
+    "SELECT u.id, u.username, u.birthday, u.email, u.bio, u.status, u.account_status, u.created_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $1 AND s.expires_at > NOW()",
+    [hashToken(token)]
+  );
+  const u = r.rows[0];
+  if (!u || u.account_status === "banned") return null;
+  return u;
+}
+
+function publicUser(u) {
+  return { id: u.id, username: u.username, bio: u.bio, status: u.status, createdAt: u.created_at };
+}
+
+async function audit(actor, action, detail) {
+  try { await pool.query("INSERT INTO audit_log (actor, action, detail) VALUES ($1, $2, $3)", [actor, action, detail || ""]); } catch (e) {}
+}
+
+// ---- simple limit so nobody can guess passwords fast ----
+const attempts = new Map();
+function tooManyAttempts(key) {
+  const now = Date.now();
+  const list = (attempts.get(key) || []).filter((t) => now - t < 15 * 60 * 1000);
+  attempts.set(key, list);
+  return list.length >= 10;
+}
+function noteAttempt(key) {
+  const list = attempts.get(key) || [];
+  list.push(Date.now());
+  attempts.set(key, list);
+}
+
+// ---- the web app and account routes ----
 const app = express();
-const server = http.createServer(app);
-const wss = new WebSocketServer({ server });
-app.use(express.json());
+app.use(express.json({ limit: "100kb" }));
 
-// ---------- Storage ----------
-const DB_FILE = path.join(__dirname, 'db.json');
-let db = { users: {}, tokens: {} };
-if (fs.existsSync(DB_FILE)) db = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
-const save = () => fs.writeFileSync(DB_FILE, JSON.stringify(db));
+// your logo, served from the top folder next to server.js
+app.get("/logo.png", (req, res) => {
+  const file = path.join(__dirname, "278EC0F3-6F36-44B7-A150-2277A21DB08D.png");
+  if (fs.existsSync(file)) res.sendFile(file); else res.status(404).end();
+});
 
-function hashPw(pw, salt) {
-  return crypto.scryptSync(pw, salt, 32).toString('hex');
-}
-// ---------- Option lists (must match the page) ----------
-const COLORS = ['#e53935','#1e88e5','#43a047','#fdd835','#8e24aa','#fb8c00','#00acc1','#ec407a','#ffffff','#212121'];
-const SKINS = ['#ffe0b2','#f1c27d','#c68642','#8d5524','#5c3a21','#b7e4c7'];
-const HATS = ['none','cap','crown','wizard','party','tophat','halo'];
-const FACES = ['smile','cool','happy','wink','angry'];
-const CAPES = ['none','red','blue','gold','rainbow'];
-const TRAILS = ['none','sparkle','fire','hearts'];
-const PETS = ['none','dog','cat','bunny','dragon'];
-const EMOTES = ['wave','dance','cheer','sit'];
+app.get("/api/username-check", async (req, res) => {
+  const name = String(req.query.name || "").trim();
+  if (!/^[A-Za-z0-9_.-]{3,20}$/.test(name)) return res.json({ ok: false, reason: "Use 3 to 20 letters, numbers, dots, dashes, or underscores." });
+  try {
+    const r = await pool.query("SELECT 1 FROM users WHERE username_lower = $1", [name.toLowerCase()]);
+    res.json({ ok: r.rowCount === 0, reason: r.rowCount ? "That name is taken." : "" });
+  } catch (e) { res.status(500).json({ ok: false, reason: "Try again in a moment." }); }
+});
 
-// ---------- World ----------
-const SIZE = 400;
-const lake = { x: 60, z: -50, r: 40 };
-const spawn = { x: 0, z: 0 };
-
-function groundAt(x, z) {
-  return Math.sin(x * 0.02) * 2.2 + Math.cos(z * 0.025) * 2.2 + Math.sin((x + z) * 0.01) * 3;
-}
-function inLake(x, z) {
-  const dx = x - lake.x, dz = z - lake.z;
-  return dx * dx + dz * dz < lake.r * lake.r;
-}
-
-let seed = 12345;
-function rnd() { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }
-
-// Houses: one per spot, claimed by the first player to press H beside it
-const houses = [
-  { id: 0, x: -80, z: 70 }, { id: 1, x: -110, z: 30 }, { id: 2, x: -60, z: -90 },
-  { id: 3, x: 90, z: 90 }, { id: 4, x: 130, z: 40 }, { id: 5, x: -140, z: -40 }
-].map(h => ({ ...h, r: 5, owner: null, locked: false, invited: [] }));
-
-// Caves: a dark mouth in the ground you walk into, with a treasure chest deep inside
-const caves = [
-  { id: 0, x: -150, z: 120, r: 14 },
-  { id: 1, x: 150, z: -120, r: 14 }
-];
-
-const obstacles = [];
-while (obstacles.length < 260) {
-  const x = (rnd() - 0.5) * (SIZE - 20);
-  const z = (rnd() - 0.5) * (SIZE - 20);
-  if (inLake(x, z)) continue;
-  if (Math.hypot(x - spawn.x, z - spawn.z) < 12) continue;
-  if (houses.some(h => Math.hypot(h.x - x, h.z - z) < h.r + 6)) continue;
-  if (caves.some(c => Math.hypot(c.x - x, c.z - z) < c.r + 4)) continue;
-  const tree = rnd() < 0.75;
-  const s = 0.8 + rnd() * 0.8;
-  obstacles.push({ kind: tree ? 'tree' : 'rock', x: +x.toFixed(1), z: +z.toFixed(1), s: +s.toFixed(2), r: tree ? 0.9 * s : 1.3 * s });
-}
-
-function freeSpot() {
-  for (let i = 0; i < 200; i++) {
-    const x = (rnd() - 0.5) * (SIZE - 30);
-    const z = (rnd() - 0.5) * (SIZE - 30);
-    if (inLake(x, z)) continue;
-    if (houses.some(h => Math.hypot(h.x - x, h.z - z) < h.r + 3)) continue;
-    if (caves.some(c => Math.hypot(c.x - x, c.z - z) < c.r + 3)) continue;
-    if (obstacles.some(o => Math.hypot(o.x - x, o.z - z) < o.r + 2)) continue;
-    return { x: +x.toFixed(1), z: +z.toFixed(1) };
+app.post("/api/signup", async (req, res) => {
+  try {
+    const username = String((req.body && req.body.username) || "").trim();
+    const password = String((req.body && req.body.password) || "");
+    const birthday = String((req.body && req.body.birthday) || "");
+    const emailRaw = String((req.body && req.body.email) || "").trim();
+    if (!/^[A-Za-z0-9_.-]{3,20}$/.test(username)) return res.status(400).json({ error: "Username must be 3 to 20 letters, numbers, dots, dashes, or underscores." });
+    if (password.length < 8 || password.length > 100) return res.status(400).json({ error: "Password must be at least 8 characters." });
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(birthday) || isNaN(Date.parse(birthday))) return res.status(400).json({ error: "Please enter your birthday." });
+    const bd = new Date(birthday);
+    if (bd > new Date() || bd.getFullYear() < 1900) return res.status(400).json({ error: "That birthday does not look right." });
+    let email = null;
+    if (emailRaw) {
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailRaw) || emailRaw.length > 200) return res.status(400).json({ error: "That email address does not look right." });
+      email = emailRaw;
+    }
+    if (username.toLowerCase() === "hunter" && !HUNTER_CODE) return res.status(400).json({ error: "That name is reserved." });
+    const hash = await bcrypt.hash(password, 12);
+    let user;
+    try {
+      const r = await pool.query(
+        "INSERT INTO users (username, username_lower, password_hash, birthday, email) VALUES ($1, $2, $3, $4, $5) RETURNING id, username, bio, status, created_at",
+        [username, username.toLowerCase(), hash, birthday, email]
+      );
+      user = r.rows[0];
+    } catch (e) {
+      if (e.code === "23505") return res.status(400).json({ error: "That name is taken." });
+      throw e;
+    }
+    const token = await createSession(user.id);
+    setSessionCookie(res, token);
+    audit(username, "signup", "");
+    res.json({ user: publicUser(user) });
+  } catch (e) {
+    console.log("signup error", e.message);
+    res.status(500).json({ error: "Something went wrong. Please try again." });
   }
-  return { x: 10, z: 10 };
-}
-// Twenty-six surface chests (same as before)
-const allRewards = [
-  { type: 'color', value: '#1e88e5' }, { type: 'hat', value: 'cap' },
-  { type: 'color', value: '#43a047' }, { type: 'face', value: 'cool' },
-  { type: 'hat', value: 'crown' }, { type: 'cape', value: 'red' },
-  { type: 'color', value: '#fdd835' }, { type: 'trail', value: 'sparkle' },
-  { type: 'hat', value: 'wizard' }, { type: 'face', value: 'happy' },
-  { type: 'color', value: '#8e24aa' }, { type: 'cape', value: 'blue' },
-  { type: 'hat', value: 'party' }, { type: 'color', value: '#fb8c00' },
-  { type: 'face', value: 'wink' }, { type: 'hat', value: 'tophat' },
-  { type: 'trail', value: 'fire' }, { type: 'color', value: '#00acc1' },
-  { type: 'cape', value: 'gold' }, { type: 'face', value: 'angry' },
-  { type: 'hat', value: 'halo' }, { type: 'trail', value: 'hearts' },
-  { type: 'color', value: '#ec407a' }, { type: 'cape', value: 'rainbow' },
-  { type: 'color', value: '#ffffff' }, { type: 'color', value: '#212121' },
-];
-const chests = allRewards.map((r, i) => ({ id: i, ...freeSpot(), reward: r }));
+});
 
-// Deep cave treasure: rarer pets, one per cave, found at the very back
-const caveTreasure = [
-  { id: 100, cave: 0, dx: 0, dz: -10, reward: { type: 'pet', value: 'dragon' } },
-  { id: 101, cave: 1, dx: 0, dz: -10, reward: { type: 'pet', value: 'cat' } }
-].map(t => ({ ...t, x: caves[t.cave].x + t.dx, z: caves[t.cave].z + t.dz }));
-
-// Common pets are bought with coins
-const PET_PRICES = { dog: 25, bunny: 40 };
-
-// Fishing: stand at the lake edge and press F
-const FISH = [
-  { name: 'Minnow', coins: 1, weight: 50 },
-  { name: 'Trout', coins: 3, weight: 30 },
-  { name: 'Bass', coins: 5, weight: 15 },
-  { name: 'Golden Carp', coins: 25, weight: 5 }
-];
-function rollFish() {
-  const total = FISH.reduce((a, f) => a + f.weight, 0);
-  let r = Math.random() * total;
-  for (const f of FISH) { if ((r -= f.weight) <= 0) return f; }
-  return FISH[0];
-}
-function nearLakeEdge(x, z) {
-  const d = Math.hypot(x - lake.x, z - lake.z);
-  return d > lake.r - 3 && d < lake.r + 6;
-}
-
-// Coins respawn about 40 seconds after being collected
-const coins = [];
-for (let i = 0; i < 60; i++) coins.push({ id: i, ...freeSpot(), taken: 0 });
-const activeCoins = () => coins.filter(c => !c.taken).map(c => ({ id: c.id, x: c.x, z: c.z }));
-
-function blockedAt(x, z) {
-  for (const o of obstacles) {
-    const dx = x - o.x, dz = z - o.z, r = o.r + 0.5;
-    if (dx * dx + dz * dz < r * r) return true;
+app.post("/api/login", async (req, res) => {
+  try {
+    const username = String((req.body && req.body.username) || "").trim();
+    const password = String((req.body && req.body.password) || "");
+    const key = (req.ip || "") + "|" + username.toLowerCase();
+    if (tooManyAttempts(key)) return res.status(429).json({ error: "Too many tries. Please wait 15 minutes." });
+    const r = await pool.query("SELECT * FROM users WHERE username_lower = $1", [username.toLowerCase()]);
+    const u = r.rows[0];
+    const ok = u ? await bcrypt.compare(password, u.password_hash) : false;
+    if (!u || !ok) { noteAttempt(key); return res.status(400).json({ error: "Wrong username or password." }); }
+    if (u.account_status === "banned") return res.status(403).json({ error: "This account has been banned." });
+    const token = await createSession(u.id);
+    setSessionCookie(res, token);
+    res.json({ user: publicUser(u) });
+  } catch (e) {
+    console.log("login error", e.message);
+    res.status(500).json({ error: "Something went wrong. Please try again." });
   }
-  return false;
-}
+});
 
-// ---------- Accounts ----------
-function newUser(salt, pw) {
-  return {
-    salt, pw,
-    color: '#e53935', skin: '#ffe0b2', hat: 'none', face: 'smile', cape: 'none', trail: 'none', pet: 'none',
-    unlockedColors: ['#e53935'], unlockedHats: ['none'], unlockedFaces: ['smile'],
-    unlockedCapes: ['none'], unlockedTrails: ['none'], unlockedPets: ['none'],
-    openedChests: [], coins: 0, v3: true
-  };
-}
-
-// Bring older accounts up to date so nobody loses their login
-function upgrade(u) {
-  if (!u.skin) u.skin = '#ffe0b2';
-  if (!u.face) u.face = 'smile';
-  if (!u.cape) u.cape = 'none';
-  if (!u.trail) u.trail = 'none';
-  if (!u.pet) u.pet = 'none';
-  if (!u.unlockedFaces) u.unlockedFaces = ['smile'];
-  if (!u.unlockedCapes) u.unlockedCapes = ['none'];
-  if (!u.unlockedTrails) u.unlockedTrails = ['none'];
-  if (!u.unlockedPets) u.unlockedPets = ['none'];
-  if (typeof u.coins !== 'number') u.coins = 0;
-  if (!u.unlockedColors) u.unlockedColors = ['#e53935'];
-  if (!u.unlockedHats) u.unlockedHats = ['none'];
-  if (!u.openedChests) u.openedChests = [];
-  if (!u.v3) { u.openedChests = []; u.v3 = true; }
-}
-Object.values(db.users).forEach(upgrade);
-save();
-
-app.post('/api/register', (req, res) => {
-  const { name, password } = req.body || {};
-  if (!name || !password || name.length > 16 || password.length < 4) {
-    return res.json({ error: 'Name up to 16 characters and password of at least 4.' });
-  }
-  if (db.users[name]) return res.json({ error: 'That name is taken.' });
-  const salt = crypto.randomBytes(16).toString('hex');
-  db.users[name] = newUser(salt, hashPw(password, salt));
-  save();
+app.post("/api/logout", async (req, res) => {
+  const token = parseCookies(req).fc_session;
+  if (token) { try { await pool.query("DELETE FROM sessions WHERE token_hash = $1", [hashToken(token)]); } catch (e) {} }
+  clearSessionCookie(res);
   res.json({ ok: true });
 });
 
-app.post('/api/login', (req, res) => {
-  const { name, password, remember } = req.body || {};
-  const u = db.users[name];
-  if (!u || hashPw(password || '', u.salt) !== u.pw) return res.json({ error: 'Wrong name or password.' });
-  const token = crypto.randomBytes(24).toString('hex');
-  db.tokens[token] = { name, remember: !!remember };
-  save();
-  res.json({ ok: true, token });
+app.get("/api/me", async (req, res) => {
+  try {
+    const u = await userFromRequest(req);
+    if (!u) return res.json({ user: null });
+    res.json({ user: publicUser(u) });
+  } catch (e) { res.json({ user: null }); }
 });
+const server = http.createServer(app);
+const wss = new WebSocketServer({ server, maxPayload: 4 * 1024 * 1024 });
 
-app.post('/api/session', (req, res) => {
-  const t = db.tokens[(req.body || {}).token];
-  if (!t) return res.json({ error: 'Session expired.' });
-  res.json({ ok: true, name: t.name });
-});
-const PAGE = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<​title>Chest Explorer 3D<​/title>
-<style>
-  html, body { margin:0; height:100%; overflow:hidden; font-family: Arial, sans-serif; background:#102010; color:#fff; }
-  #login { position:fixed; inset:0; display:flex; justify-content:center; align-items:center; background:linear-gradient(#5aa9e6,#bfe3a3); z-index:20; }
-  .card { background:#263a26ee; padding:24px; border-radius:14px; width:300px; text-align:center; }
-  input[type=text], input[type=password] { width:90%; padding:8px; margin:6px 0; border-radius:6px; border:none; }
-  button { padding:8px 14px; margin:4px 3px; border:none; border-radius:6px; background:#4caf50; color:#fff; cursor:pointer; }
-  button:hover { background:#43a047; }
-  #msg { color:#ffd54f; min-height:20px; }
-  #game { display:none; position:fixed; inset:0; }
-  #three { position:absolute; inset:0; }
-  #hud { position:absolute; top:8px; left:8px; background:#0008; padding:6px 10px; border-radius:8px; font-size:14px; }
-  #cross { position:absolute; top:50%; left:50%; width:10px; height:10px; margin:-5px 0 0 -5px; border:2px solid #fffc; border-radius:50%; pointer-events:none; }
-  #note { position:absolute; top:60px; width:100%; text-align:center; color:#ffd54f; font-size:20px; text-shadow:0 0 6px #000; pointer-events:none; }
-  #help { position:absolute; bottom:8px; left:8px; background:#0008; padding:6px 10px; border-radius:8px; font-size:12px; }
-  #log { position:absolute; bottom:44px; left:8px; width:340px; max-height:130px; overflow:hidden; font-size:13px; text-shadow:0 0 4px #000; }
-  #chatbox { position:absolute; bottom:8px; left:8px; width:340px; padding:6px; border-radius:6px; border:none; display:none; }
-  #click { position:absolute; inset:0; display:flex; justify-content:center; align-items:center; font-size:22px; background:#0006; cursor:pointer; text-shadow:0 0 6px #000; }
-  #customize { display:none; position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); background:#263a26f2; padding:18px; border-radius:14px; border:2px solid #4caf50; z-index:10; width:420px; max-width:92vw; max-height:90vh; overflow-y:auto; }
-  #preview { width:140px; height:170px; background:#9bd0f0; border-radius:10px; display:block; margin:0 auto 8px; }
-  .sec { margin:6px 0 2px; font-weight:bold; text-align:left; }
-  .row { text-align:left; }
-  .swatch { display:inline-block; width:26px; height:26px; margin:3px; border-radius:50%; border:2px solid #fff; cursor:pointer; vertical-align:middle; }
-  .swatch.sel { border-color:#ffd54f; box-shadow:0 0 6px #ffd54f; }
-  .opt { margin:2px; padding:5px 9px; background:#3b5a3b; }
-  .opt.sel { background:#ffb300; color:#000; }
-  .locked { opacity:0.25; cursor:not-allowed; }
-  #stamwrap { position:absolute; bottom:44px; right:12px; width:180px; height:14px; background:#0008; border-radius:8px; overflow:hidden; border:1px solid #fff4; }
-  #stambar { height:100%; width:100%; background:#66bb6a; transition:background 0.2s; }
-  #stamlabel { position:absolute; bottom:60px; right:12px; font-size:12px; text-shadow:0 0 4px #000; }
-  #emotes { position:absolute; bottom:8px; right:12px; background:#0008; padding:6px 10px; border-radius:8px; font-size:12px; }
-  #housepanel { display:none; position:fixed; top:50%; left:50%; transform:translate(-50%,-50%); background:#263a26f2; padding:18px; border-radius:14px; border:2px solid #4caf50; z-index:10; width:340px; max-width:92vw; text-align:left; }
-  #housepanel input { width:60%; }
-  #housepanel .inv { margin:2px 0; }
-  #prompt { position:absolute; bottom:90px; width:100%; text-align:center; font-size:18px; color:#fff; text-shadow:0 0 6px #000; pointer-events:none; }
-  #cavedark { position:absolute; inset:0; pointer-events:none; background:radial-gradient(circle at center, transparent 18%, #000 80%); opacity:0; transition:opacity 0.4s; }
-</style>
-</head>
-<body>
+const VALID_ROOMS = ["room1", "room2", "room3"];
+const ALLOWED_EMOJIS = ["\u{1F44D}", "\u2764\uFE0F", "\u{1F602}", "\u{1F389}", "\u{1F62E}", "\u{1F44F}", "\u{1F525}", "\u{1F384}"];
+const MAX_HISTORY = 40;
 
-<div id="login"><div class="card">
-  <h2>Chest Explorer 3D</h2>
-  <input type="text" id="user" placeholder="Name"><br>
-  <input type="password" id="pass" placeholder="Password"><br>
-  <label><input type="checkbox" id="remember"> Remember me</label><br>
-  <button onclick="doLogin()">Log in</button>
-  <button onclick="doRegister()">Create account</button>
-  <p id="msg"></p>
-</div></div>
-
-<div id="game">
-  <div id="three"></div>
-  <div id="cavedark"></div>
-  <div id="cross"></div>
-  <div id="hud"><​span id="who"><​/span> | Chests: <​span id="chestcount">0<​/span> | Coins: <​span id="coins">0<​/span> | Online: <​span id="online">1<​/span></div>
-  <div id="note"></div>
-  <div id="prompt"></div>
-  <div id="log"></div>
-  <input type="text" id="chatbox" placeholder="Type a message, Enter to send">
-  <div id="stamlabel">Stamina</div>
-  <div id="stamwrap"><div id="stambar"></div></div>
-  <div id="emotes">1 wave | 2 dance | 3 cheer | 4 sit</div>
-  <div id="help">WASD move | Shift sprint | Space jump | Mouse look | C customize | T chat | F fish at lake | H house | Esc free mouse</div>
-  <div id="click">Click to play</div>
-</div>
-
-<div id="housepanel">
-  <h3 style="margin:0 0 6px" id="housetitle">House</h3>
-  <div id="housebody"></div>
-  <button onclick="closeHouse()">Close</button>
-</div>
-
-<div id="customize">
-  <h3 style="margin:0 0 6px">Customize your character</h3>
-  <canvas id="preview" width="280" height="340"></canvas>
-  <div class="sec">Body color</div><div class="row" id="colors"></div>
-  <div class="sec">Skin tone</div><div class="row" id="skins"></div>
-  <div class="sec">Hat</div><div class="row" id="hats"></div>
-  <div class="sec">Face</div><div class="row" id="faces"></div>
-  <div class="sec">Cape</div><div class="row" id="capes"></div>
-  <div class="sec">Trail effect</div><div class="row" id="trails"></div>
-  <div class="sec">Pet (coins or deep cave treasure)</div><div class="row" id="pets"></div>
-  <button onclick="toggleCustomize()">Close</button> <button onclick="logout()">Log out</button>
-</div>
-
-<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
-<script>
-const TOKEN_KEY = 'ce_token';
-const $ = id => document.getElementById(id);
-const say = t => $('msg').textContent = t;
-
-async function api(path, body) {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-  return r.json();
+// ---- saved call settings (bans, mods, Room 3 password) ----
+const DATA_FILE = "data.json";
+let saved = { room3Code: DEFAULT_ROOM3, banned: [], banLog: [], hunterTokens: [], mods: [] };
+try { saved = Object.assign(saved, JSON.parse(fs.readFileSync(DATA_FILE, "utf8"))); } catch (e) {}
+if (!Array.isArray(saved.mods)) saved.mods = [];
+function saveData() {
+  try { fs.writeFileSync(DATA_FILE, JSON.stringify(saved)); } catch (e) { console.log("Could not save data.json"); }
 }
-async function doRegister() {
-  const r = await api('/api/register', { name: $('user').value.trim(), password: $('pass').value });
-  say(r.error || 'Account created! Now log in.');
-}
-async function doLogin() {
-  const r = await api('/api/login', { name: $('user').value.trim(), password: $('pass').value, remember: $('remember').checked });
-  if (r.error) return say(r.error);
-  if ($('remember').checked) localStorage.setItem(TOKEN_KEY, r.token);
-  else { localStorage.removeItem(TOKEN_KEY); sessionStorage.setItem(TOKEN_KEY, r.token); }
-  start(r.token);
-}
-function logout() {
-  localStorage.removeItem(TOKEN_KEY);
-  sessionStorage.removeItem(TOKEN_KEY);
-  location.reload();
-}
-window.addEventListener('load', async () => {
-  const t = localStorage.getItem(TOKEN_KEY);
-  if (!t) return;
-  const r = await api('/api/session', { token: t });
-  if (r.ok) start(t); else localStorage.removeItem(TOKEN_KEY);
-});
-
-// ---------- Option lists (must match the server) ----------
-const COLORS = ['#e53935','#1e88e5','#43a047','#fdd835','#8e24aa','#fb8c00','#00acc1','#ec407a','#ffffff','#212121'];
-const SKINS = ['#ffe0b2','#f1c27d','#c68642','#8d5524','#5c3a21','#b7e4c7'];
-const HATS = ['none','cap','crown','wizard','party','tophat','halo'];
-const FACES = ['smile','cool','happy','wink','angry'];
-const CAPES = ['none','red','blue','gold','rainbow'];
-const TRAILS = ['none','sparkle','fire','hearts'];
-const PETS = ['none','dog','cat','bunny','dragon'];
-const EMOTE_KEYS = { '1':'wave', '2':'dance', '3':'cheer', '4':'sit' };
-const CAPE_COLORS = { red:0xc62828, blue:0x1565c0, gold:0xffc107, rainbow:0xab47bc };
-const PET_COLORS = { dog:0xc68642, cat:0x9e9e9e, bunny:0xffffff, dragon:0x43a047 };
-
-// ---------- State ----------
-let ws, me, world = null, profile = null, customizeOpen = false, chatOpen = false, houseOpen = -1;
-let scene, camera, renderer, clock;
-const others = {};
-const chestMeshes = {};
-const coinMeshes = {};
-const bubbles = {};      // name -> { sprite, until }
-const keys = {};
-const player = { x:0, y:0, z:0, vy:0, yaw:0, pitch:0, onGround:true };
-let myAvatar = null, trailTimer = 0, myEmote = null, myEmoteUntil = 0;
-let stamina = 100, exhausted = false, inCave = -1;
-let houseData = [], housePosts = [];
-let pet = null, petKind = 'none';
-const particles = [];
-const caveLights = [];
-
-function start(token) {
-  $('login').style.display = 'none';
-  $('game').style.display = 'block';
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  ws = new WebSocket(proto + '://' + location.host);
-  ws.onopen = () => ws.send(JSON.stringify({ type: 'join', token }));
-  ws.onmessage = e => handle(JSON.parse(e.data));
-  ws.onclose = () => { $('note').textContent = 'Disconnected. Refresh to reconnect.'; };
+function findMod(name) {
+  const n = String(name || "").trim().toLowerCase();
+  return saved.mods.find((m) => m.name.toLowerCase() === n) || null;
 }
 
-function handle(m) {
-  if (m.type === 'welcome') {
-    me = m.me; world = m; profile = m.profile; houseData = m.houses;
-    player.x = m.spawn.x; player.z = m.spawn.z; player.y = groundAt(player.x, player.z);
-    $('who').textContent = me;
-    initThree();
-    refreshUI();
-    animate();
-  }
-  if (m.type === 'players') syncPlayers(m.players);
-  if (m.type === 'coins') { updateCoins(m.coins); }
-  if (m.type === 'houses') { houseData = m.houses; drawHouses(); if (houseOpen >= 0) renderHousePanel(); }
-  if (m.type === 'housemsg') flash(m.text);
-  if (m.type === 'profile') { profile = m.profile; refreshUI(); drawPreview(); rebuildPet(); }
-  if (m.type === 'chest') {
-    profile = m.profile; refreshUI(); removeChest(m.chest.id);
-    flash('Treasure found! You unlocked a new ' + m.chest.reward.type + ': ' + m.chest.reward.value);
-    document.exitPointerLock && document.exitPointerLock();
-    setTimeout(() => openCustomize(true), 250);
-  }
-  if (m.type === 'coinget') { profile.coins = m.total; $('coins').textContent = m.total; if (m.id >= 0) removeCoin(m.id); refreshUI(); }
-  if (m.type === 'fishresult') {
-    if (m.ok) { profile.coins = m.total; $('coins').textContent = m.total; flash('You caught a ' + m.name + '! +' + m.coins + ' coins'); }
-    else flash(m.text);
-    fishing = false;
-  }
-  if (m.type === 'chat') {
-    const d = document.createElement('div');
-    d.textContent = m.name + ': ' + m.text;
-    $('log').appendChild(d);
-    while ($('log').children.length > 6) $('log').removeChild($('log').firstChild);
-    showBubble(m.name, m.text);
-  }
-  if (m.type === 'error') { $('note').textContent = m.text; logout(); }
+const rooms = {};
+const history = { room1: [], room2: [], room3: [] };
+const typers = { room1: new Map(), room2: new Map(), room3: new Map() };
+const newLocks = () => ({ mute: false, cam: false, share: false, chat: false });
+const roomLocks = { room1: newLocks(), room2: newLocks(), room3: newLocks() };
+const roomStart = { room1: null, room2: null, room3: null };
+const polls = { room1: null, room2: null, room3: null };
+const watchers = new Set();
+let nextId = 1;
+let nextMsgId = 1;
+
+function send(ws, obj) {
+  if (ws.readyState === 1) ws.send(JSON.stringify(obj));
+}
+function roomMembers(room) {
+  return rooms[room] ? [...rooms[room].values()] : [];
+}
+function roomSummary() {
+  const out = {};
+  VALID_ROOMS.forEach((r) => {
+    out[r] = roomMembers(r).filter((p) => !p.chatOnly).map((p) => p.name);
+  });
+  return out;
+}
+function broadcastRooms() {
+  const summary = roomSummary();
+  watchers.forEach((w) => send(w, { type: "rooms", rooms: summary }));
+}
+function broadcastTyping(room) {
+  roomMembers(room).forEach((p) => {
+    const others = [...typers[room].entries()].filter(([id]) => id !== p.id).map(([, n]) => n);
+    send(p, { type: "typing", names: others });
+  });
+}
+function pollFor(room, ws) {
+  const p = polls[room];
+  if (!p) return null;
+  const counts = p.options.map(() => 0);
+  p.votes.forEach((opt) => { counts[opt]++; });
+  return { question: p.question, options: p.options, counts, myVote: p.votes.has(ws.id) ? p.votes.get(ws.id) : null };
+}
+function broadcastPoll(room) {
+  roomMembers(room).forEach((p) => send(p, { type: "poll", poll: pollFor(room, p) }));
+}
+function sendBansToHosts(room) {
+  roomMembers(room).filter((p) => p.isFullHost).forEach((h) => {
+    send(h, { type: "bans", banned: saved.banned, log: saved.banLog.slice(-30) });
+  });
 }
 
-let fishing = false;
-function flash(t) {
-  $('note').textContent = t;
-  clearTimeout(flash.t);
-  flash.t = setTimeout(() => { $('note').textContent = ''; }, 3500);
-}
-
-// ---------- Terrain (same formula as the server) ----------
-function groundAt(x, z) {
-  return Math.sin(x * 0.02) * 2.2 + Math.cos(z * 0.025) * 2.2 + Math.sin((x + z) * 0.01) * 3;
-}
-function inLake(x, z) {
-  const dx = x - world.lake.x, dz = z - world.lake.z;
-  return dx*dx + dz*dz < world.lake.r * world.lake.r;
-}
-function nearLakeEdge(x, z) {
-  const d = Math.hypot(x - world.lake.x, z - world.lake.z);
-  return d > world.lake.r - 3 && d < world.lake.r + 6;
-}
-function caveAt(x, z) {
-  for (const c of world.caves) if (Math.hypot(x - c.x, z - c.z) < c.r) return c.id;
-  return -1;
-}
-// ---------- Three.js scene ----------
-function initThree() {
-  scene = new THREE.Scene();
-  scene.background = new THREE.Color(0x87ceeb);
-  scene.fog = new THREE.Fog(0x87ceeb, 60, 260);
-  camera = new THREE.PerspectiveCamera(75, innerWidth / innerHeight, 0.1, 600);
-  renderer = new THREE.WebGLRenderer({ antialias: true });
-  renderer.setSize(innerWidth, innerHeight);
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
-  $('three').appendChild(renderer.domElement);
-  clock = new THREE.Clock();
-
-  scene.add(new THREE.HemisphereLight(0xffffff, 0x446644, 0.9));
-  const sun = new THREE.DirectionalLight(0xfff2cc, 0.8);
-  sun.position.set(100, 200, 50);
-  scene.add(sun);
-  window.sun = sun;
-
-  const size = world.size, seg = 120;
-  const geo = new THREE.PlaneGeometry(size, size, seg, seg);
-  geo.rotateX(-Math.PI / 2);
-  const pos = geo.attributes.position;
-  const colors = [];
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i), z = pos.getZ(i);
-    const h = groundAt(x, z);
-    pos.setY(i, h);
-    const c = new THREE.Color();
-    if (inLake(x, z)) c.set(0xd8c48a);
-    else if (caveAt(x, z) >= 0) c.setHSL(0.08, 0.25, 0.18);
-    else c.setHSL(0.27 + Math.sin(x * 0.05) * 0.02, 0.5, 0.33 + (h + 6) * 0.012);
-    colors.push(c.r, c.g, c.b);
-  }
-  geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-  geo.computeVertexNormals();
-  scene.add(new THREE.Mesh(geo, new THREE.MeshLambertMaterial({ vertexColors: true })));
-
-  const lake = new THREE.Mesh(
-    new THREE.CircleGeometry(world.lake.r, 48),
-    new THREE.MeshLambertMaterial({ color: 0x2a8fd6, transparent: true, opacity: 0.8 })
-  );
-  lake.rotation.x = -Math.PI / 2;
-  lake.position.set(world.lake.x, groundAt(world.lake.x, world.lake.z) - 0.6, world.lake.z);
-  scene.add(lake);
-
-  // fishing dock marker
-  const dock = new THREE.Mesh(new THREE.BoxGeometry(3, 0.2, 6), new THREE.MeshLambertMaterial({ color: 0x8d6e63 }));
-  dock.position.set(world.lake.x - world.lake.r - 1, groundAt(world.lake.x - world.lake.r, world.lake.z) + 0.2, world.lake.z);
-  dock.rotation.y = Math.PI / 2;
-  scene.add(dock);
-
-  const trunkMat = new THREE.MeshLambertMaterial({ color: 0x6d4c41 });
-  const leafMat = new THREE.MeshLambertMaterial({ color: 0x2e7d32 });
-  const leafMat2 = new THREE.MeshLambertMaterial({ color: 0x388e3c });
-  const rockMat = new THREE.MeshLambertMaterial({ color: 0x8d8d8d });
-  world.obstacles.forEach((o, i) => {
-    const y = groundAt(o.x, o.z);
-    if (o.kind === 'tree') {
-      const t = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.55, 3 * o.s, 6), trunkMat);
-      t.position.set(o.x, y + 1.5 * o.s, o.z); scene.add(t);
-      const l1 = new THREE.Mesh(new THREE.ConeGeometry(2.2 * o.s, 4 * o.s, 7), i % 2 ? leafMat : leafMat2);
-      l1.position.set(o.x, y + 4.2 * o.s, o.z); scene.add(l1);
-      const l2 = new THREE.Mesh(new THREE.ConeGeometry(1.6 * o.s, 3 * o.s, 7), i % 2 ? leafMat2 : leafMat);
-      l2.position.set(o.x, y + 6 * o.s, o.z); scene.add(l2);
-    } else {
-      const r = new THREE.Mesh(new THREE.DodecahedronGeometry(1.3 * o.s, 0), rockMat);
-      r.position.set(o.x, y + 0.6 * o.s, o.z); r.rotation.set(i, i * 2, 0); scene.add(r);
+function removeFromRoom(ws) {
+  watchers.delete(ws);
+  if (ws.room && rooms[ws.room] && rooms[ws.room].has(ws.id)) {
+    const room = ws.room;
+    rooms[room].delete(ws.id);
+    typers[room].delete(ws.id);
+    if (polls[room]) { polls[room].votes.delete(ws.id); broadcastPoll(room); }
+    for (const p of rooms[room].values()) {
+      if (!ws.chatOnly) send(p, { type: "left", id: ws.id });
     }
-  });
-
-  // surface chests
-  world.chests.forEach(c => {
-    if (profile.openedChests.includes(c.id)) return;
-    makeChest(c, 0xffd54f);
-  });
-  // deep cave treasure, in glowing purple chests
-  world.caveTreasure.forEach(c => {
-    if (profile.openedChests.includes(c.id)) return;
-    makeChest(c, 0xb388ff);
-  });
-
-  buildCaves();
-  drawHouses();
-  updateCoins(world.coins);
-
-  const cloudMat = new THREE.MeshBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.85 });
-  for (let i = 0; i < 18; i++) {
-    const cl = new THREE.Group();
-    for (let j = 0; j < 4; j++) {
-      const b = new THREE.Mesh(new THREE.SphereGeometry(6 + Math.random() * 5, 8, 6), cloudMat);
-      b.position.set(j * 8 - 12, Math.random() * 3, Math.random() * 5);
-      cl.add(b);
+    if (ws.isHost && !roomMembers(room).some((p) => p.isHost)) {
+      roomLocks[room] = newLocks();
+      for (const p of roomMembers(room)) send(p, { type: "locks", locks: roomLocks[room] });
     }
-    cl.position.set((Math.random() - 0.5) * size, 70 + Math.random() * 25, (Math.random() - 0.5) * size);
-    cl.userData.speed = 1 + Math.random() * 2;
-    scene.add(cl);
-    (initThree.clouds = initThree.clouds || []).push(cl);
-  }
-
-  myAvatar = makeAvatar(profile);
-  setupPreview();
-  rebuildPet();
-  addEventListener('resize', () => {
-    camera.aspect = innerWidth / innerHeight; camera.updateProjectionMatrix();
-    renderer.setSize(innerWidth, innerHeight);
-  });
-}
-
-function makeChest(c, glowColor) {
-  const g = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.BoxGeometry(1.6, 1, 1.1), new THREE.MeshLambertMaterial({ color: glowColor === 0xb388ff ? 0x4a2c7a : 0x8d5a2b }));
-  const lid = new THREE.Mesh(new THREE.BoxGeometry(1.7, 0.4, 1.2), new THREE.MeshLambertMaterial({ color: glowColor === 0xb388ff ? 0x6a3fa8 : 0xa8702f }));
-  lid.position.y = 0.7;
-  const band = new THREE.Mesh(new THREE.BoxGeometry(0.25, 1.1, 1.25), new THREE.MeshLambertMaterial({ color: glowColor }));
-  band.position.y = 0.3;
-  const glow = new THREE.PointLight(glowColor, 1.4, 14);
-  glow.position.y = 1.5;
-  g.add(body, lid, band, glow);
-  g.position.set(c.x, groundAt(c.x, c.z) + 0.5, c.z);
-  scene.add(g);
-  chestMeshes[c.id] = g;
-}
-
-// ---------- Caves with lanterns ----------
-function buildCaves() {
-  const rockMat = new THREE.MeshLambertMaterial({ color: 0x5d5d63 });
-  const lanternMat = new THREE.MeshBasicMaterial({ color: 0xffb74d });
-  world.caves.forEach(c => {
-    const gy = groundAt(c.x, c.z);
-    // a ring of boulders makes the walls, with a gap at the front (south) as the entrance
-    for (let i = 0; i < 18; i++) {
-      const a = (i / 18) * Math.PI * 2;
-      if (Math.abs(a - Math.PI / 2) < 0.35) continue;
-      const rx = c.x + Math.cos(a) * c.r, rz = c.z + Math.sin(a) * c.r;
-      const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(2.6, 0), rockMat);
-      rock.position.set(rx, groundAt(rx, rz) + 1.6, rz);
-      rock.scale.y = 1.8; rock.rotation.set(i, i * 2, 0);
-      scene.add(rock);
-    }
-    // a rock roof so the inside is dark
-    const roof = new THREE.Mesh(new THREE.CylinderGeometry(c.r + 1, c.r + 1, 1, 20), rockMat);
-    roof.position.set(c.x, gy + 7, c.z);
-    scene.add(roof);
-    // lanterns along the way in
-    for (let i = 0; i < 4; i++) {
-      const lx = c.x + (i % 2 ? 5 : -5), lz = c.z + 10 - i * 5;
-      const lan = new THREE.Group();
-      const post = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 1.6, 6), new THREE.MeshLambertMaterial({ color: 0x4e342e }));
-      post.position.y = 0.8;
-      const flame = new THREE.Mesh(new THREE.SphereGeometry(0.25, 8, 6), lanternMat);
-      flame.position.y = 1.8;
-      const light = new THREE.PointLight(0xffa726, 1.6, 16);
-      light.position.y = 1.9;
-      lan.add(post, flame, light);
-      lan.position.set(lx, groundAt(lx, lz), lz);
-      scene.add(lan);
-      caveLights.push(light);
-    }
-  });
-}
-
-// ---------- Houses ----------
-function drawHouses() {
-  housePosts.forEach(o => scene.remove(o));
-  housePosts = [];
-  houseData.forEach(h => {
-    const g = new THREE.Group();
-    const gy = groundAt(h.x, h.z);
-    const wallColor = h.owner ? (h.locked ? 0xb71c1c : 0x66bb6a) : 0xbcaaa4;
-    const wallMat = new THREE.MeshLambertMaterial({ color: wallColor });
-    const hw = h.r - 0.5;
-    // four walls, with a door gap in the south wall
-    const north = new THREE.Mesh(new THREE.BoxGeometry(hw * 2, 3.2, 0.4), wallMat); north.position.set(0, 1.6, -hw);
-    const east = new THREE.Mesh(new THREE.BoxGeometry(0.4, 3.2, hw * 2), wallMat); east.position.set(hw, 1.6, 0);
-    const west = new THREE.Mesh(new THREE.BoxGeometry(0.4, 3.2, hw * 2), wallMat); west.position.set(-hw, 1.6, 0);
-    const southL = new THREE.Mesh(new THREE.BoxGeometry(hw - 0.9, 3.2, 0.4), wallMat); southL.position.set(-(hw + 0.9) / 2 - 0.45, 1.6, hw);
-    const southR = new THREE.Mesh(new THREE.BoxGeometry(hw - 0.9, 3.2, 0.4), wallMat); southR.position.set((hw + 0.9) / 2 + 0.45, 1.6, hw);
-    const roof = new THREE.Mesh(new THREE.ConeGeometry(hw * 1.5, 2.2, 4), new THREE.MeshLambertMaterial({ color: 0x6d4c41 }));
-    roof.position.y = 4.3; roof.rotation.y = Math.PI / 4;
-    g.add(north, east, west, southL, southR, roof);
-    // name sign
-    const label = h.owner ? (h.owner + (h.locked ? ' (locked)' : '')) : 'House for sale: press H';
-    const sign = nameTag(label.slice(0, 22));
-    sign.position.set(0, 6.2, 0);
-    g.add(sign);
-    g.position.set(h.x, gy, h.z);
-    scene.add(g);
-    housePosts.push(g);
-  });
-}
-
-function houseNear(x, z) {
-  for (const h of houseData) if (Math.hypot(x - h.x, z - h.z) < h.r + 5) return h;
-  return null;
-}
-function houseBlockedAt(x, z) {
-  for (const h of houseData) {
-    if (!h.locked || !h.owner) continue;
-    if (h.owner === me || h.invited.includes(me)) continue;
-    if (Math.hypot(x - h.x, z - h.z) < h.r) return true;
-  }
-  return false;
-}
-
-// the house panel (press H next to a house)
-function openHouse(h) {
-  houseOpen = h.id;
-  document.exitPointerLock && document.exitPointerLock();
-  $('housepanel').style.display = 'block';
-  renderHousePanel();
-}
-function closeHouse() { houseOpen = -1; $('housepanel').style.display = 'none'; }
-function houseAct(action, name) { ws.send(JSON.stringify({ type: 'house', id: houseOpen, action, name })); }
-function renderHousePanel() {
-  const h = houseData.find(x => x.id === houseOpen);
-  if (!h) return closeHouse();
-  const b = $('housebody'); b.innerHTML = '';
-  const add = (tag, text, fn) => { const e = document.createElement(tag); e.textContent = text; if (fn) e.onclick = fn; b.appendChild(e); return e; };
-  $('housetitle').textContent = h.owner ? (h.owner + "'s house") : 'Empty house';
-  if (!h.owner) { add('button', 'Claim this house', () => houseAct('claim')); return; }
-  if (h.owner !== me) { add('div', h.locked ? 'Locked. Only invited friends can enter.' : 'Open. Anyone can walk in.'); return; }
-  add('button', h.locked ? 'Unlock house' : 'Lock house', () => houseAct(h.locked ? 'unlock' : 'lock'));
-  add('button', 'Give up house', () => houseAct('abandon'));
-  add('div', 'Invited friends:');
-  h.invited.forEach(n => { const d = add('div', n + '  (tap to remove)', () => houseAct('uninvite', n)); d.className = 'inv'; d.style.cursor = 'pointer'; });
-  const inp = document.createElement('input'); inp.type = 'text'; inp.placeholder = 'Friend name'; inp.id = 'invname';
-  inp.addEventListener('keydown', e => e.stopPropagation());
-  b.appendChild(inp);
-  add('button', 'Invite', () => { const v = $('invname').value.trim(); if (v) houseAct('invite', v); });
-}
-
-function updateCoins(list) {
-  const ids = {};
-  list.forEach(c => {
-    ids[c.id] = true;
-    if (coinMeshes[c.id]) return;
-    const m = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.5, 0.5, 0.12, 16),
-      new THREE.MeshLambertMaterial({ color: 0xffd700, emissive: 0x665500 })
-    );
-    m.rotation.x = Math.PI / 2;
-    m.position.set(c.x, groundAt(c.x, c.z) + 1.2, c.z);
-    scene.add(m);
-    coinMeshes[c.id] = m;
-  });
-  Object.keys(coinMeshes).forEach(id => { if (!ids[id]) removeCoin(id); });
-}
-function removeCoin(id) { const m = coinMeshes[id]; if (m) { scene.remove(m); delete coinMeshes[id]; } }
-function removeChest(id) { const m = chestMeshes[id]; if (m) { scene.remove(m); delete chestMeshes[id]; } }
-// ---------- Avatars ----------
-function makeAvatar(p) {
-  const g = new THREE.Group();
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.9, 1.1, 0.5), new THREE.MeshLambertMaterial({ color: p.color }));
-  body.position.y = 1.15; g.add(body);
-  const legL = new THREE.Mesh(new THREE.BoxGeometry(0.35, 0.7, 0.4), new THREE.MeshLambertMaterial({ color: 0x37474f }));
-  const legR = legL.clone(); legL.position.set(-0.22, 0.35, 0); legR.position.set(0.22, 0.35, 0); g.add(legL, legR);
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.7, 0.7, 0.7), new THREE.MeshLambertMaterial({ color: p.skin }));
-  head.position.y = 2.1; g.add(head);
-
-  // arms, so emotes like waving have something to move
-  const armMat = new THREE.MeshLambertMaterial({ color: p.color });
-  const armL = new THREE.Mesh(new THREE.BoxGeometry(0.25, 0.9, 0.3), armMat);
-  const armR = armL.clone();
-  armL.geometry.translate(0, -0.35, 0); armR.geometry = armL.geometry;
-  armL.position.set(-0.6, 1.6, 0); armR.position.set(0.6, 1.6, 0);
-  g.add(armL, armR);
-
-  const fc = document.createElement('canvas'); fc.width = fc.height = 64;
-  drawFace(fc.getContext('2d'), p.face);
-  const ft = new THREE.CanvasTexture(fc);
-  const face = new THREE.Mesh(new THREE.PlaneGeometry(0.66, 0.66), new THREE.MeshBasicMaterial({ map: ft, transparent: true }));
-  face.position.set(0, 2.1, 0.355); g.add(face);
-
-  addHat(g, p.hat);
-
-  if (p.cape && p.cape !== 'none') {
-    const col = p.cape === 'rainbow' ? 0xab47bc : CAPE_COLORS[p.cape];
-    const cape = new THREE.Mesh(new THREE.BoxGeometry(0.85, 1.2, 0.06), new THREE.MeshLambertMaterial({ color: col }));
-    cape.position.set(0, 1.2, -0.3); cape.rotation.x = 0.12; cape.name = 'cape';
-    cape.userData.rainbow = p.cape === 'rainbow';
-    g.add(cape);
-  }
-  g.userData = { legL, legR, armL, armR, body, appearance: JSON.stringify([p.color, p.skin, p.hat, p.face, p.cape]) };
-  return g;
-}
-
-function drawFace(c, face) {
-  c.clearRect(0, 0, 64, 64);
-  c.fillStyle = '#222'; c.strokeStyle = '#222'; c.lineWidth = 4; c.lineCap = 'round';
-  if (face === 'cool') {
-    c.fillRect(8, 20, 20, 12); c.fillRect(36, 20, 20, 12); c.fillRect(26, 24, 12, 4);
-  } else if (face === 'wink') {
-    c.beginPath(); c.arc(20, 26, 4, 0, 7); c.fill();
-    c.beginPath(); c.moveTo(38, 26); c.lineTo(52, 26); c.stroke();
-  } else if (face === 'angry') {
-    c.beginPath(); c.arc(20, 30, 4, 0, 7); c.arc(44, 30, 4, 0, 7); c.fill();
-    c.beginPath(); c.moveTo(10, 18); c.lineTo(28, 24); c.moveTo(54, 18); c.lineTo(36, 24); c.stroke();
-  } else {
-    c.beginPath(); c.arc(20, 26, 4, 0, 7); c.arc(44, 26, 4, 0, 7); c.fill();
-  }
-  c.beginPath();
-  if (face === 'angry') { c.arc(32, 52, 10, Math.PI * 1.1, Math.PI * 1.9); }
-  else if (face === 'happy') { c.arc(32, 38, 14, 0.1 * Math.PI, 0.9 * Math.PI); c.fillStyle = '#c62828'; c.fill(); }
-  else { c.arc(32, 38, 12, 0.15 * Math.PI, 0.85 * Math.PI); }
-  c.stroke();
-}
-
-function addHat(g, hat) {
-  const mat = c => new THREE.MeshLambertMaterial({ color: c });
-  if (hat === 'cap') {
-    const a = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.25, 0.78), mat(0x1565c0)); a.position.y = 2.55;
-    const b = new THREE.Mesh(new THREE.BoxGeometry(0.78, 0.08, 0.4), mat(0x0d47a1)); b.position.set(0, 2.45, 0.5);
-    g.add(a, b);
-  }
-  if (hat === 'crown') {
-    const a = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.4, 0.25, 8), mat(0xffd600)); a.position.y = 2.55; g.add(a);
-    for (let i = 0; i < 5; i++) {
-      const s = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.25, 4), mat(0xffd600));
-      const ang = i / 5 * Math.PI * 2; s.position.set(Math.cos(ang) * 0.33, 2.78, Math.sin(ang) * 0.33); g.add(s);
-    }
-  }
-  if (hat === 'wizard') {
-    const a = new THREE.Mesh(new THREE.ConeGeometry(0.5, 1.1, 10), mat(0x4527a0)); a.position.y = 3.0;
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.7, 0.7, 0.06, 12), mat(0x311b92)); b.position.y = 2.47;
-    g.add(a, b);
-  }
-  if (hat === 'party') {
-    const a = new THREE.Mesh(new THREE.ConeGeometry(0.35, 0.9, 10), mat(0xec407a)); a.position.y = 2.85; g.add(a);
-    const b = new THREE.Mesh(new THREE.SphereGeometry(0.1, 8, 6), mat(0xffee58)); b.position.y = 3.33; g.add(b);
-  }
-  if (hat === 'tophat') {
-    const a = new THREE.Mesh(new THREE.CylinderGeometry(0.33, 0.33, 0.7, 12), mat(0x111111)); a.position.y = 2.8;
-    const b = new THREE.Mesh(new THREE.CylinderGeometry(0.6, 0.6, 0.06, 12), mat(0x111111)); b.position.y = 2.47;
-    const c = new THREE.Mesh(new THREE.CylinderGeometry(0.34, 0.34, 0.12, 12), mat(0xc62828)); c.position.y = 2.55;
-    g.add(a, b, c);
-  }
-  if (hat === 'halo') {
-    const a = new THREE.Mesh(new THREE.TorusGeometry(0.4, 0.05, 8, 24), new THREE.MeshBasicMaterial({ color: 0xfff176 }));
-    a.rotation.x = Math.PI / 2; a.position.y = 2.75; g.add(a);
+    if (roomMembers(room).length === 0) { roomStart[room] = null; polls[room] = null; }
+    broadcastTyping(room);
+    broadcastRooms();
   }
 }
 
-function nameTag(name) {
-  const c = document.createElement('canvas'); c.width = 256; c.height = 64;
-  const x = c.getContext('2d');
-  x.fillStyle = 'rgba(0,0,0,0.5)'; x.fillRect(0, 8, 256, 48);
-  x.fillStyle = '#fff'; x.font = 'bold 28px Arial'; x.textAlign = 'center'; x.fillText(name, 128, 44);
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false }));
-  s.scale.set(3, 0.75, 1); s.position.y = 3.7; return s;
-}
+wss.on("connection", (ws, req) => {
+  ws.id = String(nextId++);
+  ws.room = null;
+  ws.chatOnly = false;
+  ws.isHost = false;
+  ws.isFullHost = false;
+  ws.deviceId = "";
+  ws.camOff = true;
+  ws.micOff = true;
+  ws.color = "";
+  ws.user = null;
+  ws.forced = { mute: false, cam: false, share: false, chat: false };
+  ws.isAlive = true;
+  ws.on("pong", () => { ws.isAlive = true; });
 
-// ---------- Speech bubbles ----------
-function bubbleSprite(text) {
-  const c = document.createElement('canvas'); c.width = 512; c.height = 128;
-  const x = c.getContext('2d');
-  x.fillStyle = 'rgba(255,255,255,0.95)';
-  x.beginPath(); x.roundRect(8, 8, 496, 90, 24); x.fill();
-  x.beginPath(); x.moveTo(236, 96); x.lineTo(256, 122); x.lineTo(276, 96); x.fill();
-  x.fillStyle = '#222'; x.font = 'bold 30px Arial'; x.textAlign = 'center';
-  const t = text.length > 34 ? text.slice(0, 33) + '...' : text;
-  x.fillText(t, 256, 63);
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(c), transparent: true, depthTest: false }));
-  s.scale.set(5, 1.25, 1); s.position.y = 4.9; s.renderOrder = 10;
-  return s;
-}
-function showBubble(name, text) {
-  const target = name === me ? myAvatar : (others[name] && others[name].group);
-  if (!target) return;
-  if (bubbles[name]) { bubbles[name].parent && bubbles[name].parent.remove(bubbles[name].sprite); }
-  const s = bubbleSprite(text);
-  target.add(s);
-  bubbles[name] = { sprite: s, parent: target, until: performance.now() + 5000 };
-}
+  // work out who this connection belongs to from the login cookie
+  const userReady = userFromRequest(req).then((u) => { ws.user = u; }).catch(() => { ws.user = null; });
 
-// ---------- Emotes ----------
-function applyEmote(g, emote, t, moving) {
-  const u = g.userData;
-  if (!emote) { u.armL.rotation.set(0, 0, 0); u.armR.rotation.set(0, 0, 0); g.children.forEach(ch => {}); g.userData.sitting = false; return; }
-  if (emote === 'wave') { u.armR.rotation.z = Math.PI - 0.4 + Math.sin(t * 12) * 0.5; u.armL.rotation.set(0, 0, 0); }
-  if (emote === 'dance') {
-    u.armL.rotation.z = -2.2 + Math.sin(t * 8) * 0.6; u.armR.rotation.z = 2.2 - Math.sin(t * 8) * 0.6;
-    g.position.y += Math.abs(Math.sin(t * 8)) * 0.25; g.rotation.y += 0.08;
-  }
-  if (emote === 'cheer') { u.armL.rotation.z = -2.8; u.armR.rotation.z = 2.8; g.position.y += Math.abs(Math.sin(t * 10)) * 0.4; }
-  if (emote === 'sit') { u.armL.rotation.x = -0.6; u.armR.rotation.x = -0.6; u.legL.rotation.x = -1.4; u.legR.rotation.x = -1.4; g.position.y -= 0.35; }
-}
+  ws.on("message", async (raw) => {
+    let msg;
+    try { msg = JSON.parse(raw); } catch { return; }
+    await userReady;
 
-// ---------- Pet ----------
-function makePet(kind) {
-  const g = new THREE.Group();
-  const col = PET_COLORS[kind] || 0xffffff;
-  const mat = new THREE.MeshLambertMaterial({ color: col });
-  const body = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.4, 0.8), mat); body.position.y = 0.4; g.add(body);
-  const head = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.38, 0.4), mat); head.position.set(0, 0.7, 0.45); g.add(head);
-  const eyeMat = new THREE.MeshBasicMaterial({ color: 0x111111 });
-  const e1 = new THREE.Mesh(new THREE.SphereGeometry(0.04, 6, 6), eyeMat); e1.position.set(-0.1, 0.76, 0.66);
-  const e2 = e1.clone(); e2.position.x = 0.1; g.add(e1, e2);
-  for (const [x, z] of [[-0.18, -0.3], [0.18, -0.3], [-0.18, 0.3], [0.18, 0.3]]) {
-    const l = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.25, 0.12), mat); l.position.set(x, 0.12, z); g.add(l);
-  }
-  if (kind === 'dog' || kind === 'cat') {
-    const ear1 = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.2, 0.1), mat); ear1.position.set(-0.14, 0.97, 0.45);
-    const ear2 = ear1.clone(); ear2.position.x = 0.14; g.add(ear1, ear2);
-  }
-  if (kind === 'bunny') {
-    const ear1 = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.5, 0.08), mat); ear1.position.set(-0.1, 1.05, 0.45);
-    const ear2 = ear1.clone(); ear2.position.x = 0.1; g.add(ear1, ear2);
-  }
-  if (kind === 'dragon') {
-    const wingMat = new THREE.MeshLambertMaterial({ color: 0x1b5e20 });
-    const w1 = new THREE.Mesh(new THREE.BoxGeometry(0.6, 0.05, 0.4), wingMat); w1.position.set(-0.45, 0.65, 0); w1.name = 'wingL';
-    const w2 = w1.clone(); w2.position.x = 0.45; w2.name = 'wingR'; g.add(w1, w2);
-    const horn = new THREE.Mesh(new THREE.ConeGeometry(0.06, 0.2, 6), new THREE.MeshLambertMaterial({ color: 0xffeb3b })); horn.position.set(0, 1.0, 0.45); g.add(horn);
-  }
-  return g;
-}
-function rebuildPet() {
-  if (pet) { scene.remove(pet); pet = null; }
-  petKind = profile.pet || 'none';
-  if (petKind === 'none') return;
-  pet = makePet(petKind);
-  pet.position.set(player.x + 1.5, player.y, player.z + 1.5);
-  scene.add(pet);
-}
-
-function syncPlayers(list) {
-  const seen = {};
-  list.forEach(p => {
-    if (p.name === me) { profile.color = p.color; profile.skin = p.skin; profile.hat = p.hat; profile.face = p.face; profile.cape = p.cape; profile.trail = p.trail; profile.pet = p.pet; if (petKind !== (p.pet || 'none')) rebuildPet(); drawPreview(); return; }
-    seen[p.name] = true;
-    let o = others[p.name];
-    const sig = JSON.stringify([p.color, p.skin, p.hat, p.face, p.cape]);
-    if (o && o.group.userData.appearance !== sig) { scene.remove(o.group); o = null; delete others[p.name]; }
-    if (!o) {
-      const g = makeAvatar(p);
-      g.add(nameTag(p.name));
-      g.position.set(p.x, p.y, p.z);
-      scene.add(g);
-      o = others[p.name] = { group: g, tx: p.x, ty: p.y, tz: p.z, tyaw: p.yaw, trail: p.trail, emote: null, pet: null, petKind: 'none' };
-    }
-    o.tx = p.x; o.ty = p.y; o.tz = p.z; o.tyaw = p.yaw; o.trail = p.trail; o.emote = p.emote;
-    if (o.petKind !== (p.pet || 'none')) {
-      if (o.pet) scene.remove(o.pet);
-      o.petKind = p.pet || 'none';
-      o.pet = o.petKind === 'none' ? null : makePet(o.petKind);
-      if (o.pet) { o.pet.position.set(p.x + 1.5, p.y, p.z + 1.5); scene.add(o.pet); }
-    }
-  });
-  Object.keys(others).forEach(n => { if (!seen[n]) { scene.remove(others[n].group); if (others[n].pet) scene.remove(others[n].pet); delete others[n]; } });
-  $('online').textContent = list.length;
-}
-
-function spawnParticle(x, y, z, kind) {
-  const color = kind === 'fire' ? (Math.random() < 0.5 ? 0xff7043 : 0xffca28) : kind === 'hearts' ? 0xff4081 : 0xfff59d;
-  const m = new THREE.Mesh(new THREE.SphereGeometry(kind === 'hearts' ? 0.14 : 0.1, 6, 6), new THREE.MeshBasicMaterial({ color, transparent: true }));
-  m.position.set(x + (Math.random() - 0.5) * 0.5, y + 0.3, z + (Math.random() - 0.5) * 0.5);
-  m.userData = { life: 1, vy: 0.6 + Math.random() };
-  scene.add(m); particles.push(m);
-}
-
-// ---------- Character preview ----------
-let pScene, pCam, pRen, pAvatar;
-function setupPreview() {
-  pRen = new THREE.WebGLRenderer({ canvas: $('preview'), antialias: true, alpha: false });
-  pRen.setSize(280, 340, false);
-  pScene = new THREE.Scene(); pScene.background = new THREE.Color(0x9bd0f0);
-  pScene.add(new THREE.HemisphereLight(0xffffff, 0x667766, 1.1));
-  const d = new THREE.DirectionalLight(0xffffff, 0.6); d.position.set(2, 4, 3); pScene.add(d);
-  pCam = new THREE.PerspectiveCamera(40, 280 / 340, 0.1, 50);
-  pCam.position.set(0, 1.8, 6.2); pCam.lookAt(0, 1.7, 0);
-  drawPreview();
-}
-function drawPreview() {
-  if (!pScene) return;
-  if (pAvatar) pScene.remove(pAvatar);
-  pAvatar = makeAvatar(profile); pScene.add(pAvatar);
-}
-
-// ---------- Customizer UI ----------
-function refreshUI() {
-  $('chestcount').textContent = profile.openedChests.length + ' / ' + (world.chests.length + world.caveTreasure.length);
-  $('coins').textContent = profile.coins;
-  const send = (k, v) => ws.send(JSON.stringify({ type: 'customize', [k]: v }));
-  function swatches(id, list, unlocked, cur, key) {
-    const el = $(id); el.innerHTML = '';
-    list.forEach(v => {
-      const s = document.createElement('span');
-      s.className = 'swatch' + (v === cur ? ' sel' : '') + (unlocked.includes(v) ? '' : ' locked');
-      s.style.background = v;
-      s.onclick = () => unlocked.includes(v) && send(key, v);
-      el.appendChild(s);
-    });
-  }
-  function options(id, list, unlocked, cur, key) {
-    const el = $(id); el.innerHTML = '';
-    list.forEach(v => {
-      const b = document.createElement('button');
-      b.className = 'opt' + (v === cur ? ' sel' : '') + (unlocked.includes(v) ? '' : ' locked');
-      b.textContent = v;
-      if (!unlocked.includes(v)) b.disabled = true;
-      b.onclick = () => send(key, v);
-      el.appendChild(b);
-    });
-  }
-  swatches('colors', COLORS, profile.unlockedColors, profile.color, 'color');
-  swatches('skins', SKINS, SKINS, profile.skin, 'skin');
-  options('hats', HATS, profile.unlockedHats, profile.hat, 'hat');
-  options('faces', FACES, profile.unlockedFaces, profile.face, 'face');
-  options('capes', CAPES, profile.unlockedCapes, profile.cape, 'cape');
-  options('trails', TRAILS, profile.unlockedTrails, profile.trail, 'trail');
-
-  // pets: owned ones can be picked, common ones you don't own show a coin price, deep cave ones stay locked
-  const pe = $('pets'); pe.innerHTML = '';
-  PETS.forEach(v => {
-    const owned = profile.unlockedPets.includes(v);
-    const price = world.petPrices[v];
-    const b = document.createElement('button');
-    b.className = 'opt' + (v === profile.pet ? ' sel' : '') + (owned || price ? '' : ' locked');
-    b.textContent = owned || !price ? v : v + ' (' + price + ' coins)';
-    if (!owned && !price) b.disabled = true;
-    b.onclick = () => owned ? send('pet', v) : ws.send(JSON.stringify({ type: 'buypet', pet: v }));
-    pe.appendChild(b);
-  });
-}
-function openCustomize(force) {
-  customizeOpen = force === true ? true : !customizeOpen;
-  $('customize').style.display = customizeOpen ? 'block' : 'none';
-  if (customizeOpen) { document.exitPointerLock && document.exitPointerLock(); refreshUI(); }
-}
-function toggleCustomize() { openCustomize(); }
-
-// ---------- Input ----------
-$('click').addEventListener('click', () => {
-  if (customizeOpen || houseOpen >= 0) return;
-  renderer.domElement.requestPointerLock();
-});
-document.addEventListener('pointerlockchange', () => {
-  $('click').style.display = document.pointerLockElement ? 'none' : 'flex';
-});
-document.addEventListener('mousemove', e => {
-  if (!document.pointerLockElement) return;
-  player.yaw -= e.movementX * 0.0022;
-  player.pitch -= e.movementY * 0.0022;
-  player.pitch = Math.max(-1.4, Math.min(1.4, player.pitch));
-});
-addEventListener('keydown', e => {
-  if (!world) return;
-  if (document.activeElement === $('chatbox')) {
-    if (e.key === 'Enter') {
-      const v = $('chatbox').value.trim();
-      if (v) ws.send(JSON.stringify({ type: 'chat', text: v }));
-      closeChat();
-    }
-    if (e.key === 'Escape') closeChat();
-    return;
-  }
-  if (document.activeElement && document.activeElement.id === 'invname') return;
-  const k = e.key.toLowerCase();
-  keys[k] = true;
-  if (k === 'c') openCustomize();
-  if ((k === 't' || k === 'enter') && !customizeOpen && houseOpen < 0) { e.preventDefault(); openChat(); }
-  if (k === ' ') e.preventDefault();
-  if (customizeOpen || houseOpen >= 0) return;
-  if (EMOTE_KEYS[k]) { ws.send(JSON.stringify({ type: 'emote', emote: EMOTE_KEYS[k] })); myEmote = EMOTE_KEYS[k]; myEmoteUntil = performance.now() + 3000; }
-  if (k === 'f' && nearLakeEdge(player.x, player.z) && !fishing) { fishing = true; flash('Casting your line...'); setTimeout(() => ws.send(JSON.stringify({ type: 'fish' })), 1200 + Math.random() * 1500); }
-  else if (k === 'f' && !nearLakeEdge(player.x, player.z)) flash('Stand at the edge of the lake to fish.');
-  if (k === 'h') { const h = houseNear(player.x, player.z); if (h) openHouse(h); else flash('No house nearby.'); }
-});
-addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
-addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
-function openChat() { document.exitPointerLock && document.exitPointerLock(); $('chatbox').style.display = 'block'; $('chatbox').focus(); }
-function closeChat() { $('chatbox').value = ''; $('chatbox').style.display = 'none'; $('chatbox').blur(); }
-
-function blockedAt(x, z) {
-  for (const o of world.obstacles) {
-    const dx = x - o.x, dz = z - o.z, r = o.r + 0.5;
-    if (dx * dx + dz * dz < r * r) return true;
-  }
-  return houseBlockedAt(x, z);
-}
-
-// ---------- Game loop ----------
-let lastSent = 0;
-function animate() {
-  requestAnimationFrame(animate);
-  const dt = Math.min(0.05, clock.getDelta());
-  const t = clock.elapsedTime;
-  const now = performance.now();
-
-  // movement
-  const canMove = !customizeOpen && houseOpen < 0 && document.activeElement !== $('chatbox');
-  let fx = 0, fz = 0;
-  if (canMove) {
-    if (keys['w'] || keys['arrowup']) fz -= 1;
-    if (keys['s'] || keys['arrowdown']) fz += 1;
-    if (keys['a'] || keys['arrowleft']) fx -= 1;
-    if (keys['d'] || keys['arrowright']) fx += 1;
-  }
-  const moving = !!(fx || fz);
-
-  // sprint stamina: drains while sprinting, refills while not, and you must recover before sprinting again
-  const wantSprint = keys['shift'] && moving && canMove;
-  if (exhausted && stamina > 30) exhausted = false;
-  const sprinting = wantSprint && !exhausted && stamina > 0;
-  if (sprinting) { stamina -= 25 * dt; if (stamina <= 0) { stamina = 0; exhausted = true; } }
-  else stamina = Math.min(100, stamina + (moving ? 12 : 22) * dt);
-  $('stambar').style.width = stamina + '%';
-  $('stambar').style.background = exhausted ? '#e53935' : stamina < 30 ? '#ffb300' : '#66bb6a';
-
-  const speed = (sprinting ? 15 : 9) * (inLake(player.x, player.z) ? 0.5 : 1);
-  if (moving) {
-    const len = Math.hypot(fx, fz); fx /= len; fz /= len;
-    const sin = Math.sin(player.yaw), cos = Math.cos(player.yaw);
-    const dx = (fx * cos + fz * sin) * speed * dt;
-    const dz = (-fx * sin + fz * cos) * speed * dt;
-    if (!blockedAt(player.x + dx, player.z)) player.x += dx;
-    if (!blockedAt(player.x, player.z + dz)) player.z += dz;
-    myEmote = null; fishing = fishing && false;
-  }
-  const lim = world.size / 2 - 2;
-  player.x = Math.max(-lim, Math.min(lim, player.x));
-  player.z = Math.max(-lim, Math.min(lim, player.z));
-  const gy = groundAt(player.x, player.z);
-  if (canMove && keys[' '] && player.onGround) { player.vy = 9; player.onGround = false; }
-  player.vy -= 24 * dt;
-  player.y += player.vy * dt;
-  if (player.y <= gy) { player.y = gy; player.vy = 0; player.onGround = true; }
-
-  // camera
-  camera.position.set(player.x, player.y + 2.0, player.z);
-  camera.rotation.order = 'YXZ';
-  camera.rotation.y = player.yaw;
-  camera.rotation.x = player.pitch;
-
-  // day and night (a full cycle every 4 minutes), with lanterns that glow at night and inside caves
-  const cyc = (t % 240) / 240 * Math.PI * 2;
-  const day = Math.max(0, Math.sin(cyc) * 0.5 + 0.55);
-  inCave = caveAt(player.x, player.z);
-  const caveAmount = inCave >= 0 ? 1 : 0;
-  const skyLight = 0.06 + day * 0.5;
-  const sky = new THREE.Color().setHSL(0.58, 0.55, caveAmount ? 0.02 : skyLight);
-  scene.background = sky; scene.fog.color = sky;
-  window.sun.intensity = caveAmount ? 0.03 : 0.15 + day * 0.8;
-  window.sun.position.set(Math.cos(cyc) * 200, Math.sin(cyc) * 200 + 40, 50);
-  const lanternPower = caveAmount ? 1.8 : (day < 0.35 ? 1.4 : 0.15);
-  caveLights.forEach((l, i) => { l.intensity += (lanternPower * (0.9 + Math.sin(t * 6 + i) * 0.1) - l.intensity) * Math.min(1, dt * 4); });
-  $('cavedark').style.opacity = caveAmount ? 0.55 : 0;
-  if (inCave !== animate.lastCave) { animate.lastCave = inCave; if (inCave >= 0) flash('You step into the cave. Follow the lanterns.'); }
-
-  // prompts
-  let prompt = '';
-  if (nearLakeEdge(player.x, player.z)) prompt = 'Press F to fish';
-  else { const h = houseNear(player.x, player.z); if (h) prompt = h.owner ? 'Press H for ' + h.owner + "'s house" : 'Press H to claim this house'; }
-  $('prompt').textContent = prompt;
-
-  (initThree.clouds || []).forEach(c => { c.position.x += c.userData.speed * dt; if (c.position.x > world.size / 2) c.position.x = -world.size / 2; });
-  Object.values(coinMeshes).forEach(m => { m.rotation.z += dt * 3; });
-  Object.values(chestMeshes).forEach((m, i) => { m.rotation.y += dt * 0.6; m.children[0].position.y = Math.sin(t * 2 + i) * 0.05; });
-
-  // other players glide to their latest position and play their emotes
-  Object.values(others).forEach(o => {
-    const g = o.group;
-    const dx = o.tx - g.position.x, dz = o.tz - g.position.z;
-    const sp = Math.hypot(dx, dz);
-    g.position.x += dx * Math.min(1, dt * 10);
-    g.position.y += (o.ty - g.position.y) * Math.min(1, dt * 10);
-    g.position.z += dz * Math.min(1, dt * 10);
-    let dy = o.tyaw - g.rotation.y; while (dy > Math.PI) dy -= Math.PI * 2; while (dy < -Math.PI) dy += Math.PI * 2;
-    g.rotation.y += dy * Math.min(1, dt * 10);
-    const sw = Math.sin(t * 10) * Math.min(1, sp * 4) * 0.6;
-    g.userData.legL.rotation.x = sw; g.userData.legR.rotation.x = -sw;
-    const cape = g.getObjectByName('cape');
-    if (cape) { cape.rotation.x = 0.12 + Math.min(0.6, sp * 0.8); if (cape.userData.rainbow) cape.material.color.setHSL((t * 0.3) % 1, 0.8, 0.55); }
-    g.userData.armL.rotation.set(0, 0, 0); g.userData.armR.rotation.set(0, 0, 0);
-    if (o.emote) applyEmote(g, o.emote, t, sp > 0.05);
-    if (o.trail && o.trail !== 'none' && sp > 0.05 && Math.random() < 0.5) spawnParticle(g.position.x, g.position.y, g.position.z, o.trail);
-    followPet(o.pet, g.position.x, g.position.y, g.position.z, dt, t);
-  });
-
-  // my own pet follows me
-  followPet(pet, player.x, player.y, player.z, dt, t);
-
-  // my own trail
-  if (profile.trail && profile.trail !== 'none' && moving) {
-    trailTimer += dt;
-    if (trailTimer > 0.05) { trailTimer = 0; spawnParticle(player.x, player.y, player.z, profile.trail); }
-  }
-
-  // my own avatar is only used to carry my speech bubble, so keep it at my feet, hidden from my own camera
-  if (myAvatar) { myAvatar.position.set(player.x, player.y, player.z); if (!myAvatar.parent) scene.add(myAvatar); myAvatar.visible = false; }
-  if (myAvatar && bubbles[me] && bubbles[me].sprite.parent === myAvatar) { /* bubble shows on others' screens; mine is shown in the chat log */ }
-
-  // speech bubbles fade
-  Object.keys(bubbles).forEach(n => {
-    const b = bubbles[n];
-    if (now > b.until) { b.parent && b.parent.remove(b.sprite); delete bubbles[n]; }
-  });
-
-  // particles
-  for (let i = particles.length - 1; i >= 0; i--) {
-    const p = particles[i];
-    p.userData.life -= dt * 1.4;
-    p.position.y += p.userData.vy * dt;
-    p.material.opacity = Math.max(0, p.userData.life);
-    if (p.userData.life <= 0) { scene.remove(p); particles.splice(i, 1); }
-  }
-
-  // tell the server where I am
-  if (now - lastSent > 66 && ws.readyState === 1) {
-    ws.send(JSON.stringify({ type: 'pos', x: +player.x.toFixed(2), y: +player.y.toFixed(2), z: +player.z.toFixed(2), yaw: +player.yaw.toFixed(2) }));
-    lastSent = now;
-  }
-
-  renderer.render(scene, camera);
-  if (customizeOpen && pAvatar) { pAvatar.rotation.y += dt * 0.8; pRen.render(pScene, pCam); }
-}
-
-// pets trot after their owner, stopping a couple of steps behind
-function followPet(p, ox, oy, oz, dt, t) {
-  if (!p) return;
-  const dx = ox - p.position.x, dz = oz - p.position.z;
-  const d = Math.hypot(dx, dz);
-  if (d > 40) { p.position.set(ox + 1.5, oy, oz + 1.5); return; }
-  if (d > 2.2) {
-    const step = Math.min(d - 2, (d > 6 ? 16 : 8) * dt);
-    p.position.x += dx / d * step; p.position.z += dz / d * step;
-    p.rotation.y = Math.atan2(dx, dz);
-    p.position.y = groundAt(p.position.x, p.position.z) + Math.abs(Math.sin(t * 14)) * 0.12;
-  } else {
-    p.position.y = groundAt(p.position.x, p.position.z);
-  }
-  const wl = p.getObjectByName('wingL'), wr = p.getObjectByName('wingR');
-  if (wl && wr) { wl.rotation.z = Math.sin(t * 10) * 0.5; wr.rotation.z = -Math.sin(t * 10) * 0.5; }
-}
-</script>
-</body>
-</html>`;
-
-app.get('/', (req, res) => res.type('html').send(PAGE));
-// ---------- Live game ----------
-const online = new Map(); // ws -> player state
-
-function profileOf(u) {
-  return {
-    color: u.color, skin: u.skin, hat: u.hat, face: u.face, cape: u.cape, trail: u.trail, pet: u.pet,
-    unlockedColors: u.unlockedColors, unlockedHats: u.unlockedHats, unlockedFaces: u.unlockedFaces,
-    unlockedCapes: u.unlockedCapes, unlockedTrails: u.unlockedTrails, unlockedPets: u.unlockedPets,
-    openedChests: u.openedChests, coins: u.coins
-  };
-}
-
-function housesPublic() {
-  return houses.map(h => ({ id: h.id, x: h.x, z: h.z, r: h.r, owner: h.owner, locked: h.locked, invited: h.invited }));
-}
-
-function broadcast(msg) {
-  const text = JSON.stringify(msg);
-  for (const ws of online.keys()) if (ws.readyState === 1) ws.send(text);
-}
-function sendTo(name, msg) {
-  const text = JSON.stringify(msg);
-  for (const [ws, p] of online) if (p.name === name && ws.readyState === 1) ws.send(text);
-}
-
-function playersList() {
-  return [...online.values()].map(p => {
-    const u = db.users[p.name];
-    return {
-      name: p.name, x: p.x, y: p.y, z: p.z, yaw: p.yaw,
-      color: u.color, skin: u.skin, hat: u.hat, face: u.face, cape: u.cape, trail: u.trail, pet: u.pet,
-      emote: p.emote && Date.now() < p.emoteUntil ? p.emote : null
-    };
-  });
-}
-
-let dirty = false;
-setInterval(() => {
-  if (dirty) { broadcast({ type: 'players', players: playersList() }); dirty = false; }
-}, 66);
-
-setInterval(() => {
-  const now = Date.now();
-  let changed = false;
-  coins.forEach(c => { if (c.taken && now - c.taken > 40000) { c.taken = 0; changed = true; } });
-  if (changed) broadcast({ type: 'coins', coins: activeCoins() });
-}, 5000);
-
-// Can this player stand at (x, z)? Locked houses keep out everyone except owner and invited friends.
-function houseBlocks(name, x, z) {
-  for (const h of houses) {
-    if (!h.locked || !h.owner) continue;
-    if (h.owner === name || h.invited.includes(name)) continue;
-    if (Math.hypot(x - h.x, z - h.z) < h.r) return true;
-  }
-  return false;
-}
-
-function giveReward(u, r) {
-  if (r.type === 'color' && !u.unlockedColors.includes(r.value)) u.unlockedColors.push(r.value);
-  if (r.type === 'hat' && !u.unlockedHats.includes(r.value)) u.unlockedHats.push(r.value);
-  if (r.type === 'face' && !u.unlockedFaces.includes(r.value)) u.unlockedFaces.push(r.value);
-  if (r.type === 'cape' && !u.unlockedCapes.includes(r.value)) u.unlockedCapes.push(r.value);
-  if (r.type === 'trail' && !u.unlockedTrails.includes(r.value)) u.unlockedTrails.push(r.value);
-  if (r.type === 'pet' && !u.unlockedPets.includes(r.value)) u.unlockedPets.push(r.value);
-}
-
-wss.on('connection', ws => {
-  ws.on('message', raw => {
-    let m; try { m = JSON.parse(raw); } catch { return; }
-
-    if (m.type === 'join') {
-      const t = db.tokens[m.token];
-      if (!t || !db.users[t.name]) return ws.send(JSON.stringify({ type: 'error', text: 'Please log in again.' }));
-      for (const [other, p] of online) if (p.name === t.name) { other.close(); online.delete(other); }
-      const y = groundAt(spawn.x, spawn.z);
-      online.set(ws, { name: t.name, x: spawn.x, y, z: spawn.z, yaw: 0, emote: null, emoteUntil: 0, lastFish: 0, lastEmote: 0, lastChat: 0 });
-      const u = db.users[t.name];
-      ws.send(JSON.stringify({
-        type: 'welcome', me: t.name, size: SIZE, lake, spawn, obstacles, caves,
-        houses: housesPublic(), petPrices: PET_PRICES,
-        chests: chests.map(c => ({ id: c.id, x: c.x, z: c.z, reward: c.reward })),
-        caveTreasure: caveTreasure.map(c => ({ id: c.id, x: c.x, z: c.z, reward: c.reward })),
-        coins: activeCoins(), profile: profileOf(u)
-      }));
-      dirty = true;
+    if (msg.type === "watchrooms") {
+      watchers.add(ws);
+      send(ws, { type: "rooms", rooms: roomSummary() });
       return;
     }
 
-    const me = online.get(ws);
-    if (!me) return;
-    const u = db.users[me.name];
+    if (msg.type === "checkmod") {
+      send(ws, { type: "modcheck", modded: !!findMod(String(msg.name || "").slice(0, 30)) });
+      return;
+    }
 
-    if (m.type === 'pos') {
-      const x = Number(m.x), y = Number(m.y), z = Number(m.z), yaw = Number(m.yaw);
-      if (![x, y, z, yaw].every(Number.isFinite)) return;
-      if (Math.hypot(x - me.x, z - me.z) > 8) return;
-      if (Math.abs(x) > SIZE / 2 || Math.abs(z) > SIZE / 2) return;
-      if (blockedAt(x, z)) return;
-      if (houseBlocks(me.name, x, z)) return;
-      me.x = x; me.y = y; me.z = z; me.yaw = yaw;
-      dirty = true;
-
-      // surface chests
-      const chest = chests.find(c => !u.openedChests.includes(c.id) && Math.hypot(c.x - x, c.z - z) < 2.5);
-      if (chest) {
-        u.openedChests.push(chest.id);
-        giveReward(u, chest.reward);
-        u.coins += 5;
-        save();
-        ws.send(JSON.stringify({ type: 'chest', chest: { id: chest.id, reward: chest.reward }, profile: profileOf(u) }));
+    if (msg.type === "join") {
+      if (ws.room) return;
+      if (!ws.user) {
+        send(ws, { type: "error", message: "Please log in first." });
+        return;
+      }
+      if (!VALID_ROOMS.includes(msg.room)) return;
+      const deviceId = String(msg.deviceId || "").slice(0, 80);
+      if (deviceId && saved.banned.some((b) => b.deviceId === deviceId)) {
+        send(ws, { type: "error", message: "You have been banned from Friends Call." });
+        return;
+      }
+      if (msg.room === "room3" && msg.code !== saved.room3Code) {
+        send(ws, { type: "error", message: "Wrong code for Room 3." });
+        return;
       }
 
-      // deep cave treasure
-      const deep = caveTreasure.find(c => !u.openedChests.includes(c.id) && Math.hypot(c.x - x, c.z - z) < 2.5);
-      if (deep) {
-        u.openedChests.push(deep.id);
-        giveReward(u, deep.reward);
-        u.coins += 20;
-        save();
-        ws.send(JSON.stringify({ type: 'chest', chest: { id: deep.id, reward: deep.reward }, profile: profileOf(u) }));
-      }
+      // the name in calls is always the account name, so nobody can pretend to be someone else
+      const joinName = ws.user.username;
+      let newToken = null;
+      let newModToken = null;
+      let isFullHost = false;
+      let isMod = false;
 
-      // coins
-      const coin = coins.find(c => !c.taken && Math.hypot(c.x - x, c.z - z) < 2);
-      if (coin) {
-        coin.taken = Date.now();
-        u.coins += 1;
-        save();
-        ws.send(JSON.stringify({ type: 'coinget', id: coin.id, total: u.coins }));
-        broadcast({ type: 'coins', coins: activeCoins() });
-      }
-    }
-
-    if (m.type === 'customize') {
-      if (m.color && COLORS.includes(m.color) && u.unlockedColors.includes(m.color)) u.color = m.color;
-      if (m.skin && SKINS.includes(m.skin)) u.skin = m.skin;
-      if (m.hat && HATS.includes(m.hat) && u.unlockedHats.includes(m.hat)) u.hat = m.hat;
-      if (m.face && FACES.includes(m.face) && u.unlockedFaces.includes(m.face)) u.face = m.face;
-      if (m.cape && CAPES.includes(m.cape) && u.unlockedCapes.includes(m.cape)) u.cape = m.cape;
-      if (m.trail && TRAILS.includes(m.trail) && u.unlockedTrails.includes(m.trail)) u.trail = m.trail;
-      if (m.pet && PETS.includes(m.pet) && u.unlockedPets.includes(m.pet)) u.pet = m.pet;
-      save();
-      ws.send(JSON.stringify({ type: 'profile', profile: profileOf(u) }));
-      dirty = true;
-    }
-
-    // buy a common pet with coins
-    if (m.type === 'buypet') {
-      const price = PET_PRICES[m.pet];
-      if (price && !u.unlockedPets.includes(m.pet) && u.coins >= price) {
-        u.coins -= price;
-        u.unlockedPets.push(m.pet);
-        save();
-        ws.send(JSON.stringify({ type: 'profile', profile: profileOf(u) }));
-        ws.send(JSON.stringify({ type: 'coinget', id: -1, total: u.coins }));
-      }
-    }
-
-    // chat and speech bubbles
-    if (m.type === 'chat') {
-      const now = Date.now();
-      if (now - me.lastChat < 400) return;
-      me.lastChat = now;
-      const text = String(m.text || '').slice(0, 80);
-      if (text) broadcast({ type: 'chat', name: me.name, text });
-    }
-
-    // emotes
-    if (m.type === 'emote') {
-      const now = Date.now();
-      if (now - me.lastEmote < 800) return;
-      if (!EMOTES.includes(m.emote)) return;
-      me.lastEmote = now;
-      me.emote = m.emote;
-      me.emoteUntil = now + 3000;
-      dirty = true;
-      setTimeout(() => { dirty = true; }, 3100);
-    }
-
-    // fishing
-    if (m.type === 'fish') {
-      const now = Date.now();
-      if (now - me.lastFish < 4000) return;
-      if (!nearLakeEdge(me.x, me.z)) return ws.send(JSON.stringify({ type: 'fishresult', ok: false, text: 'Stand at the edge of the lake to fish.' }));
-      me.lastFish = now;
-      const f = rollFish();
-      u.coins += f.coins;
-      save();
-      ws.send(JSON.stringify({ type: 'fishresult', ok: true, name: f.name, coins: f.coins, total: u.coins }));
-    }
-
-    // houses: claim, lock, unlock, invite, uninvite
-    if (m.type === 'house') {
-      const h = houses[Number(m.id)];
-      if (!h) return;
-      if (m.action === 'claim') {
-        const already = houses.some(x => x.owner === me.name);
-        if (h.owner || already) return ws.send(JSON.stringify({ type: 'housemsg', text: h.owner ? 'That house is already owned.' : 'You already own a house.' }));
-        if (Math.hypot(me.x - h.x, me.z - h.z) > h.r + 4) return;
-        h.owner = me.name;
-      } else if (h.owner === me.name) {
-        if (m.action === 'lock') h.locked = true;
-        if (m.action === 'unlock') h.locked = false;
-        if (m.action === 'invite') {
-          const friend = String(m.name || '').slice(0, 16);
-          if (db.users[friend] && friend !== me.name && !h.invited.includes(friend)) h.invited.push(friend);
+      if (joinName.toLowerCase() === "hunter") {
+        const tokenOk = typeof msg.hunterToken === "string" && msg.hunterToken && saved.hunterTokens.includes(msg.hunterToken);
+        const codeOk = !!HUNTER_CODE && msg.hunterCode === HUNTER_CODE;
+        if (!tokenOk && !codeOk) {
+          send(ws, { type: "error", message: "Wrong code for the name Hunter.", clearToken: !!msg.hunterToken });
+          return;
         }
-        if (m.action === 'uninvite') h.invited = h.invited.filter(n => n !== String(m.name));
-        if (m.action === 'abandon') { h.owner = null; h.locked = false; h.invited = []; }
-      } else return;
-      broadcast({ type: 'houses', houses: housesPublic() });
+        if (codeOk && !tokenOk) {
+          newToken = crypto.randomBytes(24).toString("hex");
+          saved.hunterTokens.push(newToken);
+          if (saved.hunterTokens.length > 20) saved.hunterTokens.shift();
+          saveData();
+        }
+        isFullHost = true;
+      } else {
+        const mod = findMod(joinName);
+        if (mod) {
+          const tokenOk = typeof msg.modToken === "string" && msg.modToken && mod.tokens.includes(msg.modToken);
+          const typed = String(msg.modCode || "").trim().slice(0, 40);
+          if (!mod.code) {
+            if (!typed) {
+              send(ws, { type: "error", message: "You were made a mod. Type the code you want to use for this name, then join again.", needModCode: true });
+              return;
+            }
+            mod.code = typed;
+            newModToken = crypto.randomBytes(24).toString("hex");
+            mod.tokens.push(newModToken);
+            saveData();
+          } else if (!tokenOk) {
+            if (!typed || typed !== mod.code) {
+              send(ws, { type: "error", message: typed ? "Wrong code for this name." : "This name needs its code.", needModCode: true, clearModToken: !!msg.modToken });
+              return;
+            }
+            newModToken = crypto.randomBytes(24).toString("hex");
+            mod.tokens.push(newModToken);
+            if (mod.tokens.length > 10) mod.tokens.shift();
+            saveData();
+          }
+          isMod = true;
+        }
+      }
+
+      ws.room = msg.room;
+      ws.chatOnly = !!msg.chatOnly;
+      ws.name = joinName;
+      ws.deviceId = deviceId;
+      ws.isFullHost = isFullHost;
+      ws.isHost = isFullHost || isMod;
+      rooms[ws.room] = rooms[ws.room] || new Map();
+      const room = rooms[ws.room];
+      if (!roomStart[ws.room]) roomStart[ws.room] = Date.now();
+
+      const others = ws.chatOnly ? [] : [...room.values()].filter((p) => !p.chatOnly).map((p) => ({ id: p.id, name: p.name, camOff: p.camOff, micOff: p.micOff, color: p.color }));
+      send(ws, { type: "joined", id: ws.id, peers: others, history: history[ws.room], host: ws.isHost, fullHost: ws.isFullHost, locks: roomLocks[ws.room], startedAt: roomStart[ws.room], poll: pollFor(ws.room, ws) });
+      room.set(ws.id, ws);
+      if (newToken) send(ws, { type: "hunterToken", token: newToken });
+      if (newModToken) send(ws, { type: "modToken", token: newModToken });
+      if (ws.isFullHost) sendBansToHosts(ws.room);
+
+      if (!ws.chatOnly) {
+        for (const p of room.values()) {
+          if (p.id !== ws.id) send(p, { type: "peerjoined", id: ws.id, name: ws.name });
+        }
+      }
+      broadcastRooms();
+    }
+
+    if (msg.type === "chat" && ws.room) {
+      if (!ws.isHost && (ws.forced.chat || roomLocks[ws.room].chat)) return;
+      const text = String(msg.text || "").trim().slice(0, 500);
+      let image = null;
+      if (typeof msg.image === "string" && /^data:image\/(png|jpeg|gif|webp);base64,[A-Za-z0-9+\/=]+$/.test(msg.image) && msg.image.length < 3 * 1024 * 1024) image = msg.image;
+      if (!text && !image) return;
+      const entry = { type: "chat", msgId: nextMsgId++, name: ws.name, text, image, reacts: [], color: ws.color || "" };
+      history[ws.room].push(entry);
+      if (history[ws.room].length > MAX_HISTORY) history[ws.room].shift();
+      typers[ws.room].delete(ws.id);
+      for (const p of roomMembers(ws.room)) send(p, { ...entry, fromId: ws.id });
+      broadcastTyping(ws.room);
+    }
+
+    if (msg.type === "msgreact" && ws.room) {
+      if (!ALLOWED_EMOJIS.includes(msg.emoji)) return;
+      const entry = history[ws.room].find((m) => m.msgId === msg.msgId);
+      if (!entry) return;
+      let r = entry.reacts.find((x) => x.emoji === msg.emoji);
+      if (!r) { r = { emoji: msg.emoji, count: 0 }; entry.reacts.push(r); }
+      r.count++;
+      for (const p of roomMembers(ws.room)) send(p, { type: "msgreact", msgId: msg.msgId, emoji: msg.emoji, count: r.count });
+    }
+
+    if (msg.type === "typing" && ws.room) {
+      if (msg.on && !ws.isHost && (ws.forced.chat || roomLocks[ws.room].chat)) return;
+      if (msg.on) typers[ws.room].set(ws.id, ws.name);
+      else typers[ws.room].delete(ws.id);
+      broadcastTyping(ws.room);
+    }
+
+    if (msg.type === "camstate" && ws.room && !ws.chatOnly) {
+      ws.camOff = !!msg.off;
+      for (const p of roomMembers(ws.room)) {
+        if (p.id !== ws.id) send(p, { type: "camstate", id: ws.id, off: !!msg.off });
+      }
+    }
+
+    if (msg.type === "setcolor" && ws.room && !ws.chatOnly) {
+      let c = String(msg.color || "").slice(0, 10);
+      if (c === "gold") { if (!ws.isHost) return; }
+      else if (!/^#[0-9a-fA-F]{6}$/.test(c)) return;
+      ws.color = c;
+      for (const p of roomMembers(ws.room)) {
+        if (p.id !== ws.id) send(p, { type: "setcolor", id: ws.id, color: c });
+      }
+    }
+
+    if (msg.type === "micstate" && ws.room && !ws.chatOnly) {
+      ws.micOff = !!msg.off;
+      for (const p of roomMembers(ws.room)) {
+        if (p.id !== ws.id) send(p, { type: "micstate", id: ws.id, off: !!msg.off });
+      }
+    }
+
+    if (msg.type === "speaking" && ws.room && !ws.chatOnly) {
+      for (const p of roomMembers(ws.room)) {
+        if (p.id !== ws.id) send(p, { type: "speaking", id: ws.id, on: !!msg.on });
+      }
+    }
+
+    if (msg.type === "react" && ws.room && !ws.chatOnly) {
+      if (!ALLOWED_EMOJIS.includes(msg.emoji)) return;
+      for (const p of roomMembers(ws.room)) send(p, { type: "react", emoji: msg.emoji, fromId: ws.id });
+    }
+
+    if (msg.type === "pollvote" && ws.room && polls[ws.room]) {
+      const p = polls[ws.room];
+      const opt = Number(msg.option);
+      if (!Number.isInteger(opt) || opt < 0 || opt >= p.options.length) return;
+      p.votes.set(ws.id, opt);
+      broadcastPoll(ws.room);
+    }
+
+    // ---- host powers: Hunter (full host) and mods ----
+    if (msg.type === "hostkick" && ws.room && ws.isHost) {
+      const target = rooms[ws.room] && rooms[ws.room].get(String(msg.target));
+      if (target && target.id !== ws.id && !target.isFullHost) {
+        send(target, { type: "kicked" });
+        setTimeout(() => { removeFromRoom(target); target.terminate(); }, 300);
+      }
+    }
+
+    if (msg.type === "hostban" && ws.room && ws.isFullHost) {
+      const target = rooms[ws.room] && rooms[ws.room].get(String(msg.target));
+      if (target && target.id !== ws.id) {
+        if (target.deviceId && !saved.banned.some((b) => b.deviceId === target.deviceId)) {
+          saved.banned.push({ deviceId: target.deviceId, name: target.name });
+        }
+        saved.banLog.push({ action: "Banned", name: target.name, at: Date.now() });
+        if (saved.banLog.length > 100) saved.banLog.shift();
+        saveData();
+        audit(ws.name, "ban", target.name);
+        send(target, { type: "banned" });
+        setTimeout(() => { removeFromRoom(target); target.terminate(); }, 300);
+        VALID_ROOMS.forEach(sendBansToHosts);
+      }
+    }
+
+    if (msg.type === "hostunban" && ws.room && ws.isFullHost) {
+      const idx = saved.banned.findIndex((b) => b.deviceId === msg.deviceId);
+      if (idx !== -1) {
+        const gone = saved.banned.splice(idx, 1)[0];
+        saved.banLog.push({ action: "Unbanned", name: gone.name, at: Date.now() });
+        if (saved.banLog.length > 100) saved.banLog.shift();
+        saveData();
+        audit(ws.name, "unban", gone.name);
+        VALID_ROOMS.forEach(sendBansToHosts);
+      }
+    }
+
+    if (msg.type === "hostroomcode" && ws.room && ws.isFullHost) {
+      const code = String(msg.code || "").trim().slice(0, 30);
+      if (!code) return;
+      saved.room3Code = code;
+      saveData();
+      audit(ws.name, "room3 password changed", "");
+    }
+
+    if (msg.type === "hostmod" && ws.room && ws.isFullHost) {
+      const name = String(msg.name || "").trim().slice(0, 30);
+      if (!name || name.toLowerCase() === "hunter") return;
+      if (!findMod(name)) {
+        saved.mods.push({ name, code: "", tokens: [] });
+        saveData();
+        audit(ws.name, "mod added", name);
+      }
+      send(ws, { type: "modnotice", text: name + " is now a mod. They will set their own code the next time they join." });
+    }
+
+    if (msg.type === "hostunmod" && ws.room && ws.isFullHost) {
+      const name = String(msg.name || "").trim().toLowerCase();
+      const idx = saved.mods.findIndex((m) => m.name.toLowerCase() === name);
+      if (idx !== -1) {
+        const gone = saved.mods.splice(idx, 1)[0];
+        saveData();
+        audit(ws.name, "mod removed", gone.name);
+        VALID_ROOMS.forEach((r) => roomMembers(r).forEach((p) => {
+          if (p.name && p.name.toLowerCase() === gone.name.toLowerCase() && !p.isFullHost) {
+            send(p, { type: "kicked" });
+            setTimeout(() => { removeFromRoom(p); p.terminate(); }, 300);
+          }
+        }));
+        send(ws, { type: "modnotice", text: gone.name + " is no longer a mod." });
+      } else {
+        send(ws, { type: "modnotice", text: "No mod with that name." });
+      }
+    }
+
+    if (msg.type === "hostforce" && ws.room && ws.isHost) {
+      if (!["mute", "cam", "share", "chat"].includes(msg.action)) return;
+      const target = rooms[ws.room] && rooms[ws.room].get(String(msg.target));
+      if (target && target.id !== ws.id && !target.isFullHost) {
+        target.forced[msg.action] = !!msg.on;
+        send(target, { type: "force", action: msg.action, on: !!msg.on });
+      }
+    }
+
+    if (msg.type === "hostlock" && ws.room && ws.isHost) {
+      if (!["mute", "cam", "share", "chat"].includes(msg.key)) return;
+      roomLocks[ws.room][msg.key] = !!msg.on;
+      for (const p of roomMembers(ws.room)) send(p, { type: "locks", locks: roomLocks[ws.room] });
+    }
+
+    if (msg.type === "hostsanta" && ws.room && ws.isHost) {
+      const pool2 = roomMembers(ws.room).filter((p) => !p.chatOnly);
+      if (!pool2.length) return;
+      const pick = pool2[Math.floor(Math.random() * pool2.length)];
+      for (const p of roomMembers(ws.room)) send(p, { type: "santa", name: pick.name });
+    }
+
+    if (msg.type === "hostannounce" && ws.room && ws.isHost) {
+      const text = String(msg.text || "").trim().slice(0, 200);
+      if (!text) return;
+      for (const p of roomMembers(ws.room)) send(p, { type: "announce", text });
+    }
+
+    if (msg.type === "hostpoll" && ws.room && ws.isHost) {
+      const question = String(msg.question || "").trim().slice(0, 120);
+      const options = Array.isArray(msg.options) ? msg.options.map((o) => String(o).trim().slice(0, 40)).filter(Boolean).slice(0, 6) : [];
+      if (!question || options.length < 2) return;
+      polls[ws.room] = { question, options, votes: new Map() };
+      broadcastPoll(ws.room);
+    }
+
+    if (msg.type === "hostpollclose" && ws.room && ws.isHost) {
+      polls[ws.room] = null;
+      broadcastPoll(ws.room);
+    }
+
+    if (["offer", "answer", "ice"].includes(msg.type) && ws.room) {
+      const target = rooms[ws.room] && rooms[ws.room].get(msg.to);
+      if (target) send(target, { ...msg, from: ws.id, name: ws.name });
     }
   });
 
-  ws.on('close', () => {
-    online.delete(ws);
-    dirty = true;
-  });
+  ws.on("close", () => removeFromRoom(ws));
+  ws.on("error", () => removeFromRoom(ws));
 });
 
+setInterval(() => {
+  wss.clients.forEach((ws) => {
+    if (!ws.isAlive) { removeFromRoom(ws); return ws.terminate(); }
+    ws.isAlive = false;
+    ws.ping();
+  });
+}, 30000);
+const PAGE = String.raw`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <​title>Friends Call<​/title>
+  <style>
+    :root { --bg: #14161f; --text: #fff; --panel: #1c1f2e; --panel2: #2a2e44; --border: #2a2e44; --input-bg: #fff; --input-text: #111; --accent: #5b6cff; }
+    body.light { --bg: #eef1f8; --text: #14161f; --panel: #ffffff; --panel2: #e1e6f2; --border: #cfd6e8; --input-bg: #fff; --input-text: #111; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: system-ui, sans-serif; background: var(--bg); color: var(--text); height: 100vh; overflow: hidden; }
+
+    /* ---- new: welcome, sign up, log in ---- */
+    #welcome, #authBox { position: fixed; inset: 0; z-index: 50; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 16px; padding: 20px; background: radial-gradient(circle at 30% 20%, #23284a 0%, #14161f 60%); color: #fff; overflow-y: auto; }
+    #welcome img.logo, #authBox img.logo { width: 120px; height: 120px; border-radius: 28px; object-fit: cover; box-shadow: 0 8px 30px rgba(91,108,255,.45); animation: pop .5s ease-out; }
+    @keyframes pop { from { transform: scale(.7); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+    #welcome h1 { margin: 0; font-size: 34px; }
+    #welcome p { margin: 0; opacity: .8; max-width: 340px; text-align: center; line-height: 1.5; }
+    .bigBtn { width: 270px; padding: 14px 18px; border: none; border-radius: 30px; font-size: 17px; font-weight: bold; cursor: pointer; color: #fff; background: var(--accent); transition: transform .15s, filter .15s; }
+    .bigBtn:hover { transform: translateY(-2px); filter: brightness(1.1); }
+    .bigBtn.alt { background: #2a2e44; }
+    .authCard { width: 100%; max-width: 340px; display: flex; flex-direction: column; gap: 10px; background: #1c1f2e; padding: 24px; border-radius: 20px; box-shadow: 0 10px 40px rgba(0,0,0,.45); }
+    .authCard h2 { margin: 0 0 4px; text-align: center; }
+    .authCard label { font-size: 13px; opacity: .8; }
+    .authCard input { width: 100%; padding: 12px; border-radius: 10px; border: none; font-size: 16px; background: #fff; color: #111; }
+    .pwRow { position: relative; }
+    .pwRow button { position: absolute; right: 6px; top: 6px; border: none; border-radius: 8px; padding: 6px 10px; background: #2a2e44; color: #fff; cursor: pointer; font-size: 13px; }
+    .hint { font-size: 13px; min-height: 18px; }
+    .hint.good { color: #3bff6a; }
+    .hint.bad { color: #ff9b9b; }
+    .linkBtn { background: none; border: none; color: #8fa0ff; cursor: pointer; font-size: 14px; text-decoration: underline; }
+    #authError { color: #ff9b9b; min-height: 20px; text-align: center; font-size: 14px; }
+
+    /* ---- new: signed-in bar on the join screen ---- */
+    #accountBar { position: fixed; top: 12px; right: 12px; z-index: 25; display: none; align-items: center; gap: 8px; background: var(--panel2); padding: 6px 8px 6px 14px; border-radius: 24px; font-size: 14px; }
+    #accountBar button { border: none; border-radius: 16px; padding: 6px 12px; background: #d9435a; color: #fff; cursor: pointer; font-size: 13px; }
+
+    /* ---- your existing call styles, unchanged ---- */
+    #themeBtn { position: fixed; top: 52px; left: 12px; z-index: 20; padding: 8px 14px; border: none; border-radius: 20px; background: var(--panel2); color: var(--text); cursor: pointer; font-size: 14px; }
+    #timer { position: fixed; top: 14px; left: 12px; z-index: 20; padding: 6px 14px; border-radius: 20px; background: var(--panel2); color: var(--text); font-size: 14px; font-variant-numeric: tabular-nums; display: none; }
+    #join { position: relative; height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; overflow: hidden; background: linear-gradient(to bottom, #060b24 0%, #14224f 55%, #2c3e73 100%); color: #fff; }
+    body.light #join { background: linear-gradient(to bottom, #8fb4e8 0%, #c5daf5 55%, #e8f0fb 100%); color: #14161f; }
+    #join > .box { position: relative; z-index: 3; display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 26px 34px; background: rgba(10, 16, 40, 0.72); border-radius: 18px; border: 3px solid transparent; animation: boxGlow 4s linear infinite; backdrop-filter: blur(4px); color: #fff; }
+    body.light #join > .box { background: rgba(255, 255, 255, 0.78); color: #14161f; }
+    #join h1 { margin: 0; text-shadow: 0 0 14px rgba(255,255,255,.5); }
+    body.light #join h1 { text-shadow: none; }
+    #join input[type=text], #join input:not([type]), #join select, #join .btn { font-size: 18px; padding: 12px 18px; border-radius: 10px; border: none; width: 270px; }
+    #join .btn { background: #c8283c; color: #fff; cursor: pointer; }
+    #join .btn:hover { background: #e03348; }
+    #join .btn.alt { background: #3b5bdb; }
+    #join label.remember { font-size: 15px; display: flex; gap: 8px; align-items: center; }
+    #error { color: #ff9b9b; min-height: 20px; }
+    body.light #error { color: #c0222f; }
+    #roomList { font-size: 14px; opacity: .9; text-align: center; line-height: 1.5; }
+    @keyframes boxGlow {
+      0% { box-shadow: 0 0 18px #ff3b3b; border-color: #ff3b3b; }
+      25% { box-shadow: 0 0 18px #ffd23b; border-color: #ffd23b; }
+      50% { box-shadow: 0 0 18px #3bff6a; border-color: #3bff6a; }
+      75% { box-shadow: 0 0 18px #3b9bff; border-color: #3b9bff; }
+      100% { box-shadow: 0 0 18px #ff3b3b; border-color: #ff3b3b; }
+    }
+    .lights { position: absolute; left: 0; right: 0; top: 0; height: 46px; z-index: 4; display: flex; justify-content: space-around; align-items: flex-start; pointer-events: none; }
+    .lights::before { content: ""; position: absolute; left: 0; right: 0; top: 6px; height: 3px; background: #0b3d1e; }
+    .bulb { position: relative; width: 14px; height: 22px; margin-top: 8px; border-radius: 50% 50% 50% 50% / 40% 40% 60% 60%; animation: twinkle 1.6s ease-in-out infinite; }
+    .bulb:nth-child(4n+1) { background: #ff3b3b; color: #ff3b3b; }
+    .bulb:nth-child(4n+2) { background: #ffd23b; color: #ffd23b; animation-delay: .4s; }
+    .bulb:nth-child(4n+3) { background: #3bff6a; color: #3bff6a; animation-delay: .8s; }
+    .bulb:nth-child(4n+4) { background: #3b9bff; color: #3b9bff; animation-delay: 1.2s; }
+    @keyframes twinkle { 0%, 100% { opacity: 1; box-shadow: 0 0 14px 4px currentColor; } 50% { opacity: .35; box-shadow: 0 0 4px 1px currentColor; } }
+    .snow { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+    .flake { position: absolute; top: -10px; background: #fff; border-radius: 50%; opacity: .85; animation: fall linear infinite; }
+    @keyframes fall { to { transform: translateY(105vh) translateX(40px); } }
+    .village { position: absolute; left: 0; right: 0; bottom: 0; height: 190px; z-index: 2; pointer-events: none; }
+    .ground { position: absolute; left: 0; right: 0; bottom: 0; height: 46px; background: linear-gradient(to bottom, #f4f8ff, #cfdcf2); border-radius: 50% 50% 0 0 / 22px 22px 0 0; }
+    .house { position: absolute; bottom: 30px; background: #3a2a3f; }
+    .house::before { content: ""; position: absolute; left: -10px; right: -10px; top: -26px; height: 28px; background: #f4f8ff; clip-path: polygon(50% 0, 100% 100%, 0 100%); }
+    .house .win { position: absolute; width: 16px; height: 16px; background: #ffcf5a; box-shadow: 0 0 14px 4px rgba(255, 207, 90, .75); animation: glow 3s ease-in-out infinite; }
+    @keyframes glow { 0%, 100% { opacity: 1; } 50% { opacity: .65; } }
+    .tree { position: absolute; bottom: 36px; width: 0; height: 0; border-left: 18px solid transparent; border-right: 18px solid transparent; border-bottom: 62px solid #0f4d2b; }
+    .tree::after { content: ""; position: absolute; left: -6px; top: 62px; width: 12px; height: 12px; background: #4a2e1a; }
+    #call { display: none; height: 100%; }
+    #main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+    #videos { flex: 1; display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 8px; padding: 8px; overflow: auto; }
+    .tile { position: relative; background: #000; border-radius: 10px; overflow: hidden; min-height: 200px; }
+    .tile video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+    .tile .avatar { display: none; position: absolute; inset: 0; align-items: center; justify-content: center; background: #1c1f2e; }
+    .tile.camoff .avatar { display: flex; }
+    .avatar div { width: 96px; height: 96px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 48px; font-weight: bold; color: #fff; }
+    .tile span.label { position: absolute; left: 8px; bottom: 8px; background: rgba(0,0,0,.6); color: #fff; padding: 2px 8px; border-radius: 6px; font-size: 14px; z-index: 2; }
+    .tile .micIcon { position: absolute; right: 8px; bottom: 8px; z-index: 2; font-size: 16px; background: rgba(0,0,0,.6); border-radius: 6px; padding: 2px 6px; display: none; }
+    .tile.muted .micIcon { display: block; }
+    .tile.speaking { outline: 3px solid #3bff6a; box-shadow: 0 0 16px #3bff6a; }
+    .thumbWrap { position: relative; width: 64px; height: 48px; }
+    .thumb { width: 100%; height: 100%; object-fit: cover; border-radius: 6px; cursor: pointer; }
+    #bgPanel .thumbX { position: absolute; top: -6px; right: -6px; width: 18px; height: 18px; padding: 0; border-radius: 50%; background: #d9435a; color: #fff; font-size: 11px; line-height: 1; }
+    .leavingBadge { display: none; position: absolute; top: 8px; left: 50%; transform: translateX(-50%); background: rgba(217, 67, 90, .92); color: #fff; padding: 4px 14px; border-radius: 14px; font-size: 14px; font-weight: bold; z-index: 3; }
+    .tile.leaving .leavingBadge { display: block; }
+    .tile.leaving video { opacity: .55; }
+    .float { position: absolute; bottom: 40px; font-size: 44px; pointer-events: none; animation: floatUp 2.4s ease-out forwards; z-index: 10; }
+    @keyframes floatUp { 0% { transform: translateY(0) scale(.6); opacity: 1; } 100% { transform: translateY(-190px) scale(1.4); opacity: 0; } }
+    #controls { display: flex; gap: 10px; justify-content: center; padding: 10px; flex-wrap: wrap; position: relative; }
+    #controls button { font-size: 16px; padding: 10px 18px; border: none; border-radius: 10px; background: var(--panel2); color: var(--text); cursor: pointer; }
+    #controls .leave { background: #d9435a; color: #fff; }
+    #emojiPicker { display: none; position: absolute; bottom: 62px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 8px; gap: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.35); z-index: 15; }
+    #emojiPicker button { font-size: 26px; padding: 6px 10px; background: transparent; }
+    #chat { display: none; width: 320px; min-width: 0; flex-shrink: 0; overflow: hidden; flex-direction: column; background: var(--panel); border-left: 1px solid var(--border); }
+    #chatTitle { position: relative; }
+    .xBtn { position: absolute; top: 6px; left: 6px; width: 28px; height: 28px; border: none; border-radius: 50%; background: #d9435a; color: #fff; font-size: 16px; line-height: 1; cursor: pointer; z-index: 5; }
+    #chatTitle .xBtn { top: 50%; transform: translateY(-50%); }
+    #chatTitle .titleText { margin-left: 36px; }
+    #hostPanel .xBtn { position: sticky; align-self: flex-start; flex-shrink: 0; }
+    #chatTitle { padding: 12px; font-weight: bold; border-bottom: 1px solid var(--border); }
+    #messages { flex: 1; overflow-y: auto; padding: 10px; display: flex; flex-direction: column; gap: 8px; }
+    .msg { background: var(--panel2); padding: 6px 10px; border-radius: 8px; word-wrap: break-word; position: relative; }
+    .msgReacts { margin-top: 4px; font-size: 14px; }
+    .reactBtn { position: absolute; right: 6px; top: 4px; border: none; background: transparent; cursor: pointer; font-size: 14px; opacity: .5; }
+    .reactBtn:hover { opacity: 1; }
+    .miniPicker { display: none; flex-wrap: wrap; gap: 2px; margin-top: 6px; padding: 4px; background: var(--panel); border: 1px solid var(--border); border-radius: 10px; }
+    .miniPicker button { border: none; background: transparent; cursor: pointer; font-size: 20px; padding: 2px 5px; border-radius: 6px; }
+    .miniPicker button:hover { background: var(--panel2); }
+    #typing { min-height: 18px; padding: 0 12px; font-size: 13px; opacity: .8; }
+    #chatForm { display: flex; gap: 6px; padding: 10px; border-top: 1px solid var(--border); }
+    #chatInput { flex: 1; min-width: 0; padding: 10px; border-radius: 8px; border: none; font-size: 15px; background: var(--input-bg); color: var(--input-text); }
+    #picBtn { display: flex; align-items: center; padding: 0 10px; border-radius: 8px; background: var(--panel2); cursor: pointer; font-size: 18px; }
+    .msg img { display: block; max-width: 100%; max-height: 220px; margin-top: 6px; border-radius: 8px; }
+    #chatForm button { flex-shrink: 0; padding: 10px 14px; border: none; border-radius: 8px; background: #5b6cff; color: #fff; cursor: pointer; }
+    #toasts { position: fixed; top: 14px; right: 14px; z-index: 30; display: flex; flex-direction: column; gap: 8px; pointer-events: none; }
+    .toast { background: var(--panel); color: var(--text); border: 1px solid var(--border); border-left: 5px solid #5b6cff; padding: 10px 14px; border-radius: 10px; max-width: 280px; box-shadow: 0 6px 20px rgba(0,0,0,.35); animation: toastIn .25s ease-out, toastOut .4s ease-in 3.6s forwards; }
+    .toast b { display: block; font-size: 13px; margin-bottom: 2px; }
+    @keyframes toastIn { from { transform: translateX(40px); opacity: 0; } to { transform: translateX(0); opacity: 1; } }
+    @keyframes toastOut { to { opacity: 0; transform: translateY(-10px); } }
+    #bgPanel { display: none; position: absolute; bottom: 62px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px; gap: 8px; flex-direction: column; box-shadow: 0 6px 20px rgba(0,0,0,.35); z-index: 15; min-width: 220px; max-width: 300px; }
+    #bgPanel button, #bgPanel label { font-size: 14px; padding: 8px 12px; border: none; border-radius: 8px; background: var(--panel2); color: var(--text); cursor: pointer; text-align: center; }
+    .hostBar { position: absolute; top: 8px; right: 8px; display: none; gap: 4px; z-index: 6; }
+    .hostBar button { font-size: 12px; padding: 4px 7px; border: none; border-radius: 6px; background: rgba(0,0,0,.65); color: #fff; cursor: pointer; }
+    .hostBar button.on { background: #d9435a; }
+    body.isHost .hostBar { display: flex; }
+    body:not(.isFullHost) .hostBar button[data-action="ban"] { display: none; }
+    #hostPanel { display: none; position: absolute; bottom: 62px; right: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px; gap: 8px; flex-direction: column; box-shadow: 0 6px 20px rgba(0,0,0,.35); z-index: 15; min-width: 240px; max-height: 70vh; overflow-y: auto; }
+    #hostPanel button { font-size: 14px; padding: 8px 12px; border: none; border-radius: 8px; background: var(--panel2); color: var(--text); cursor: pointer; }
+    #hostPanel button.on { background: #d9435a; color: #fff; }
+    #hostPanel .sectionTitle { font-size: 13px; font-weight: bold; margin-top: 4px; }
+    body:not(.isFullHost) .hunterOnly { display: none; }
+    #callSnow { position: absolute; inset: 0; z-index: 4; pointer-events: none; overflow: hidden; }
+    #callLights { position: absolute; left: 0; right: 0; top: 0; height: 40px; z-index: 5; display: flex; justify-content: space-around; align-items: flex-start; pointer-events: none; }
+    #callLights::before { content: ""; position: absolute; left: 0; right: 0; top: 6px; height: 3px; background: #0b3d1e; }
+    #main { position: relative; }
+    #countdown { display: block; position: absolute; top: 42px; left: 50%; transform: translateX(-50%); z-index: 6; background: repeating-linear-gradient(45deg, #c8283c 0, #c8283c 12px, #ffffff 12px, #ffffff 24px); color: #0f4d2b; padding: 6px 20px; border-radius: 16px; border: 3px solid #0f4d2b; font-size: 15px; font-weight: bold; text-shadow: 0 0 4px #fff, 0 0 6px #fff; pointer-events: none; white-space: nowrap; animation: countGlow 2.4s ease-in-out infinite; }
+    @keyframes countGlow { 0%, 100% { box-shadow: 0 0 10px #ffd23b, 0 0 18px rgba(255, 210, 59, .5); } 50% { box-shadow: 0 0 20px #ffd23b, 0 0 34px rgba(255, 210, 59, .9); } }
+    #santaBanner { display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 20; background: rgba(10, 16, 40, .92); color: #fff; border: 3px solid #ffd23b; border-radius: 18px; padding: 24px 36px; font-size: 26px; font-weight: bold; text-align: center; box-shadow: 0 0 30px #ffd23b; pointer-events: none; }
+    #announceBanner { display: none; position: absolute; top: 90px; left: 50%; transform: translateX(-50%); z-index: 22; max-width: 80%; background: linear-gradient(135deg, #c8283c, #0f4d2b); color: #fff; border: 3px solid #ffd23b; border-radius: 16px; padding: 16px 28px; font-size: 22px; font-weight: bold; text-align: center; box-shadow: 0 0 26px #ffd23b; pointer-events: none; }
+    #pollBox { display: none; position: absolute; top: 90px; right: 12px; z-index: 21; width: 260px; background: var(--panel); color: var(--text); border: 2px solid #ffd23b; border-radius: 14px; padding: 12px; box-shadow: 0 6px 20px rgba(0,0,0,.45); }
+    #pollBox .q { font-weight: bold; margin-bottom: 8px; }
+    #pollBox .opt { position: relative; display: block; width: 100%; margin-top: 6px; padding: 8px 10px; border: none; border-radius: 8px; background: var(--panel2); color: var(--text); text-align: left; cursor: pointer; overflow: hidden; font-size: 14px; }
+    #pollBox .opt .fill { position: absolute; left: 0; top: 0; bottom: 0; background: var(--accent); opacity: .45; z-index: 0; }
+    #pollBox .opt .txt { position: relative; z-index: 1; display: flex; justify-content: space-between; gap: 8px; }
+    #pollBox .opt.mine { outline: 2px solid #3bff6a; }
+    #pollBox .closeP { margin-top: 8px; font-size: 12px; padding: 4px 10px; border: none; border-radius: 8px; background: #d9435a; color: #fff; cursor: pointer; display: none; }
+    body.isHost #pollBox .closeP { display: inline-block; }
+    #bannedList, #banLogList { display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+    #bannedList .row, #banLogList .row { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: var(--panel2); padding: 4px 8px; border-radius: 8px; }
+    #bannedList .row button { font-size: 12px; padding: 3px 8px; }
+    #hostBtn { display: none; }
+    body.isHost #hostBtn { display: inline-block; }
+    #colorPanel { display: none; position: absolute; bottom: 62px; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 10px; gap: 8px; flex-direction: column; align-items: center; box-shadow: 0 6px 20px rgba(0,0,0,.35); z-index: 15; }
+    #colorPanel .swatches { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; max-width: 200px; }
+    .goldText { background: linear-gradient(90deg, #b8860b, #ffd700, #fff6b0, #ffd700, #b8860b); background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent !important; -webkit-text-fill-color: transparent; animation: goldSweep 2.2s linear infinite; font-weight: bold; }
+    .goldBg { position: relative; overflow: hidden; background: radial-gradient(circle at 30% 30%, #fff6b0 0%, #ffd700 35%, #b8860b 100%) !important; box-shadow: 0 0 18px #ffd700, inset 0 0 12px rgba(255,255,255,.4); animation: goldPulse 2s ease-in-out infinite; }
+    .goldBg::after { content: ""; position: absolute; top: -20%; left: -60%; width: 40%; height: 140%; background: linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.85), rgba(255,255,255,0)); transform: skewX(-20deg); animation: goldGlint 2.2s ease-in-out infinite; }
+    @keyframes goldGlint { 0% { left: -60%; } 60%, 100% { left: 130%; } }
+    @keyframes goldPulse { 0%, 100% { box-shadow: 0 0 12px #ffd700, inset 0 0 10px rgba(255,255,255,.3); } 50% { box-shadow: 0 0 26px #fff3a0, inset 0 0 16px rgba(255,255,255,.6); } }
+    @keyframes goldSweep { 0% { background-position: 0% 0; } 100% { background-position: 200% 0; } }
+    #colorPanel .goldBtn { font-size: 14px; padding: 8px 14px; border: none; border-radius: 8px; cursor: pointer; color: #3a2a00; font-weight: bold; background: linear-gradient(90deg, #b8860b, #ffd700, #fff6b0, #ffd700, #b8860b); background-size: 200% 100%; animation: goldSweep 2.2s linear infinite; display: none; }
+    body.isHost #colorPanel .goldBtn { display: block; }
+    #colorWheel { width: 180px; height: 180px; border-radius: 50%; cursor: crosshair; touch-action: none; }
+    #colorPanel button.reset { font-size: 14px; padding: 6px 12px; border: none; border-radius: 8px; background: var(--panel2); color: var(--text); cursor: pointer; }
+    #controls button.accented { background: var(--accent); color: #fff; }
+    @media (max-width: 700px) { #chat { position: fixed; right: 0; top: 0; bottom: 0; width: 85%; z-index: 5; } .village { height: 150px; } }
+  <​/style>
+<​/head>
+<body>
+
+  <div id="welcome">
+    <img class="logo" src="/logo.png" alt="Friends Call">
+    <h1>Friends Call</h1>
+    <p>Welcome! Hang out with your friends in video calls and chat rooms.</p>
+    <button class="bigBtn" id="showSignup">Sign Up<​/button>
+    <button class="bigBtn alt" id="showLogin">Log In<​/button>
+  </div>
+
+  <div id="authBox">
+    <img class="logo" src="/logo.png" alt="Friends Call" style="width:80px;height:80px;border-radius:20px">
+    <div class="authCard" id="signupCard" style="display:none">
+      <h2>Create your account</h2>
+      <label for="suUser">Username (required)</label>
+      <input id="suUser" autocomplete="username" maxlength="20">
+      <div class="hint" id="suUserHint"></div>
+      <label for="suBday">Birthday (required)</label>
+      <input id="suBday" type="date">
+      <label for="suPass">Password (required, at least 8 characters)</label>
+      <div class="pwRow"><input id="suPass" type="password" autocomplete="new-password" maxlength="100"><button type="button" id="suPassEye">Show<​/button></div>
+      <label for="suEmail">Email (optional)</label>
+      <input id="suEmail" type="email" autocomplete="email" maxlength="200">
+      <div id="authError"></div>
+      <button class="bigBtn" id="suGo" style="width:100%">Create Account<​/button>
+      <button class="linkBtn" id="suToLogin">I already have an account<​/button>
+      <button class="linkBtn" id="suBack">Back<​/button>
+    </div>
+    <div class="authCard" id="loginCard" style="display:none">
+      <h2>Welcome back</h2>
+      <label for="liUser">Username</label>
+      <input id="liUser" autocomplete="username" maxlength="20">
+      <label for="liPass">Password</label>
+      <div class="pwRow"><input id="liPass" type="password" autocomplete="current-password" maxlength="100"><button type="button" id="liPassEye">Show<​/button></div>
+      <div id="authError2" style="color:#ff9b9b;min-height:20px;text-align:center;font-size:14px"></div>
+      <button class="bigBtn" id="liGo" style="width:100%">Log In<​/button>
+      <button class="linkBtn" id="liToSignup">Create an account<​/button>
+      <button class="linkBtn" id="liBack">Back<​/button>
+    </div>
+  </div>
+
+  <div id="accountBar"><span id="accountName"><​/span><button id="logoutBtn">Log out<​/button></div>
+
+  <div id="timer">Meeting time: 0:00</div>
+  <button id="themeBtn">Light mode</button>
+  <div id="toasts"></div>
+    <div id="join" style="display:none">
+    <div class="lights" id="lights"></div>
+    <div class="snow" id="snow"></div>
+    <div class="village">
+      <div class="house" style="left: 6%; width: 70px; height: 54px;"><div class="win" style="left: 10px; top: 14px;"></div><div class="win" style="right: 10px; top: 14px; animation-delay: .7s;"></div></div>
+      <div class="tree" style="left: 17%;"></div>
+      <div class="house" style="left: 26%; width: 90px; height: 74px;"><div class="win" style="left: 14px; top: 18px; animation-delay: .3s;"></div><div class="win" style="right: 14px; top: 18px; animation-delay: 1.1s;"></div></div>
+      <div class="tree" style="left: 40%;"></div>
+      <div class="house" style="left: 48%; width: 64px; height: 50px;"><div class="win" style="left: 24px; top: 14px; animation-delay: .9s;"></div></div>
+      <div class="tree" style="left: 59%;"></div>
+      <div class="house" style="left: 66%; width: 100px; height: 80px;"><div class="win" style="left: 16px; top: 20px; animation-delay: .5s;"></div><div class="win" style="right: 16px; top: 20px; animation-delay: 1.4s;"></div></div>
+      <div class="tree" style="left: 82%;"></div>
+      <div class="house" style="left: 88%; width: 66px; height: 52px;"><div class="win" style="left: 24px; top: 14px; animation-delay: .2s;"></div></div>
+      <div class="ground"></div>
+    </div>
+
+    <div class="box">
+      <img src="/logo.png" alt="Friends Call" style="width:72px;height:72px;border-radius:18px;object-fit:cover">
+      <h1>Friends Call</h1>
+      <div id="hello" style="font-size:15px;opacity:.9"></div>
+      <input id="hunterCode" placeholder="Special code for Hunter" style="display:none">
+      <input id="modCode" placeholder="Your mod code" style="display:none">
+      <label class="remember"><input type="checkbox" id="remember" checked> Remember me<​/label>
+      <select id="room">
+        <option value="room1">Room 1</option>
+        <option value="room2">Room 2</option>
+        <option value="room3">Room 3 (code needed)</option>
+      </select>
+      <input id="code" placeholder="Room 3 code" style="display:none">
+      <div id="roomList"></div>
+      <div id="error"></div>
+      <button class="btn" id="go">Join call<​/button>
+      <button class="btn alt" id="chatOnly">Chat only<​/button>
+    </div>
+  </div>
+
+  <div id="call">
+    <div id="main">
+      <div id="callSnow"></div>
+      <div id="callLights"></div>
+      <div id="countdown"></div>
+      <div id="santaBanner"></div>
+      <div id="announceBanner"></div>
+      <div id="pollBox"><div class="q" id="pollQ"></div><div id="pollOpts"></div><button class="closeP" id="pollClose">Close poll<​/button></div>
+      <div id="videos"></div>
+      <div id="controls">
+        <div id="emojiPicker"></div>
+        <div id="bgPanel">
+          <button id="bgNone">No background<​/button>
+          <button id="bgBlur">Blur background<​/button>
+          <label>Upload image<input type="file" id="bgFile" accept="image/*" style="display:none"><​/label>
+          <div id="bgGallery" style="display:flex;flex-wrap:wrap;gap:8px;max-height:180px;overflow-y:auto;padding-top:6px"></div>
+        </div>
+        <div id="hostPanel">
+          <button class="xBtn" id="hostClose" title="Close host controls">X<​/button>
+          <button id="hpMute">Mute everyone<​/button>
+          <button id="hpCam">Turn off everyone's cameras<​/button>
+          <button id="hpShare">Block screen sharing for everyone<​/button>
+          <button id="hpChat">Lock the chat for everyone<​/button>
+          <button id="hpSanta">Pick a secret Santa<​/button>
+          <button id="hpAnnounce">Send an announcement<​/button>
+          <button id="hpPoll">Start a poll<​/button>
+          <button class="hunterOnly" id="hpMod">Mod person<​/button>
+          <button class="hunterOnly" id="hpUnmod">Unmod person<​/button>
+          <button class="hunterOnly" id="hpRoomCode">Change Room 3 password<​/button>
+          <div class="sectionTitle hunterOnly">Banned people<​/div>
+          <div class="hunterOnly" id="bannedList"></div>
+          <div class="sectionTitle hunterOnly">Ban log<​/div>
+          <div class="hunterOnly" id="banLogList"></div>
+        </div>
+        <button id="mute">Mute<​/button>
+        <button id="cam">Camera off<​/button>
+        <div id="colorPanel">
+          <canvas id="colorWheel" width="180" height="180"></canvas>
+          <input type="range" id="colorLight" min="20" max="80" value="50" style="width:180px">
+          <button class="goldBtn" id="goldBtn">Gold<​/button>
+          <button class="reset" id="colorReset">Reset color<​/button>
+        </div>
+        <button id="colorBtn">Color<​/button>
+        <button id="bgBtn">Background<​/button>
+        <button id="share">Share screen<​/button>
+        <button id="react">React<​/button>
+        <button id="chatBtn">Chat<​/button>
+        <button id="hostBtn">Host controls<​/button>
+        <button class="leave" id="leave">Leave<​/button>
+      </div>
+    </div>
+    <div id="chat">
+      <div id="chatTitle"><button class="xBtn" id="chatClose" title="Close chat">X<​/button><​span class="titleText" id="chatTitleText">Chat<​/span></div>
+      <div id="messages"></div>
+      <div id="typing"></div>
+      <form id="chatForm">
+        <input id="chatInput" placeholder="Type a message" autocomplete="off" maxlength="500">
+        <label id="picBtn" title="Send a picture">📷<input type="file" id="picFile" accept="image/*" style="display:none"><​/label>
+        <button type="submit">Send<​/button>
+      </form>
+    </div>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1/selfie_segmentation.js" crossorigin="anonymous"><​/script>
+  <script>
+    /* ---- NEW: accounts. Decides which screen to show: welcome, sign up, log in, or the join screen ---- */
+    let currentUser = null;
+    const $ = (id) => document.getElementById(id);
+    function showOnly(which) {
+      $("welcome").style.display = which === "welcome" ? "flex" : "none";
+      $("authBox").style.display = (which === "signup" || which === "login") ? "flex" : "none";
+      $("signupCard").style.display = which === "signup" ? "flex" : "none";
+      $("loginCard").style.display = which === "login" ? "flex" : "none";
+      $("join").style.display = which === "join" ? "flex" : "none";
+      $("accountBar").style.display = which === "join" ? "flex" : "none";
+      $("themeBtn").style.display = which === "join" ? "block" : "none";
+    }
+    function enterApp(user) {
+      currentUser = user;
+      $("hello").textContent = "Signed in as " + user.username;
+      $("accountName").textContent = user.username;
+      showOnly("join");
+      updateHunterBox();
+    }
+    async function api(path, body) {
+      const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+      let data = {};
+      try { data = await r.json(); } catch (e) {}
+      return { ok: r.ok, data };
+    }
+    $("showSignup").onclick = () => showOnly("signup");
+    $("showLogin").onclick = () => showOnly("login");
+    $("suToLogin").onclick = () => showOnly("login");
+    $("liToSignup").onclick = () => showOnly("signup");
+    $("suBack").onclick = () => showOnly("welcome");
+    $("liBack").onclick = () => showOnly("welcome");
+    function wireEye(btnId, inputId) {
+      $(btnId).onclick = () => {
+        const i = $(inputId);
+        const show = i.type === "password";
+        i.type = show ? "text" : "password";
+        $(btnId).textContent = show ? "Hide" : "Show";
+      };
+    }
+    wireEye("suPassEye", "suPass");
+    wireEye("liPassEye", "liPass");
+
+    // username availability, checked as you type
+    let nameTimer = null;
+    $("suUser").addEventListener("input", () => {
+      const hint = $("suUserHint");
+      const n = $("suUser").value.trim();
+      clearTimeout(nameTimer);
+      if (!n) { hint.textContent = ""; hint.className = "hint"; return; }
+      hint.textContent = "Checking..."; hint.className = "hint";
+      nameTimer = setTimeout(async () => {
+        try {
+          const r = await fetch("/api/username-check?name=" + encodeURIComponent(n));
+          const d = await r.json();
+          if (d.ok) { hint.textContent = "That name is available."; hint.className = "hint good"; }
+          else { hint.textContent = d.reason || "Not available."; hint.className = "hint bad"; }
+        } catch (e) { hint.textContent = ""; }
+      }, 350);
+    });
+
+    $("suGo").onclick = async () => {
+      const err = $("authError");
+      err.textContent = "";
+      const username = $("suUser").value.trim();
+      const birthday = $("suBday").value;
+      const password = $("suPass").value;
+      const email = $("suEmail").value.trim();
+      if (!username || !birthday || !password) { err.textContent = "Username, birthday, and password are required."; return; }
+      $("suGo").disabled = true;
+      const res = await api("/api/signup", { username, birthday, password, email });
+      $("suGo").disabled = false;
+      if (!res.ok) { err.textContent = res.data.error || "Could not create the account."; return; }
+      enterApp(res.data.user);
+    };
+    $("liGo").onclick = async () => {
+      const err = $("authError2");
+      err.textContent = "";
+      const username = $("liUser").value.trim();
+      const password = $("liPass").value;
+      if (!username || !password) { err.textContent = "Enter your username and password."; return; }
+      $("liGo").disabled = true;
+      const res = await api("/api/login", { username, password });
+      $("liGo").disabled = false;
+      if (!res.ok) { err.textContent = res.data.error || "Could not log in."; return; }
+      enterApp(res.data.user);
+    };
+    ["liUser", "liPass"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("liGo").click(); }));
+    ["suUser", "suBday", "suPass", "suEmail"].forEach((id) => $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("suGo").click(); }));
+    $("logoutBtn").onclick = async () => {
+      await api("/api/logout");
+      location.reload();
+    };
+    // when someone comes back, stay logged in
+    (async function startUp() {
+      try {
+        const r = await fetch("/api/me");
+        const d = await r.json();
+        if (d.user) enterApp(d.user); else showOnly("welcome");
+      } catch (e) { showOnly("welcome"); }
+    })();
+
+    /* ---- your existing call code. The only change: your name now comes from your account ---- */
+    const roomSelect = document.getElementById("room");
+    const codeInput = document.getElementById("code");
+    const errorBox = document.getElementById("error");
+    const hunterCodeInput = document.getElementById("hunterCode");
+    const modCodeInput = document.getElementById("modCode");
+    const rememberBox = document.getElementById("remember");
+    const videos = document.getElementById("videos");
+    const chatPanel = document.getElementById("chat");
+    const messagesBox = document.getElementById("messages");
+    const typingBox = document.getElementById("typing");
+    const shareBtn = document.getElementById("share");
+    const themeBtn = document.getElementById("themeBtn");
+    const toasts = document.getElementById("toasts");
+    const picker = document.getElementById("emojiPicker");
+    const bgPanel = document.getElementById("bgPanel");
+    const hostPanel = document.getElementById("hostPanel");
+    const timerEl = document.getElementById("timer");
+    const EMOJIS = ["\u{1F44D}", "\u2764\uFE0F", "\u{1F602}", "\u{1F389}", "\u{1F62E}", "\u{1F44F}", "\u{1F525}", "\u{1F384}"];
+    const nameInput = { get value() { return currentUser ? currentUser.username : ""; }, addEventListener() {} };
+
+    function getDeviceId() {
+      let d = localStorage.getItem("deviceId");
+      if (!d) {
+        d = (crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2));
+        localStorage.setItem("deviceId", d);
+      }
+      return d;
+    }
+    const deviceId = getDeviceId();
+
+    (function theme() {
+      if (localStorage.getItem("theme") === "light") document.body.classList.add("light");
+      themeBtn.textContent = document.body.classList.contains("light") ? "Dark mode" : "Light mode";
+      themeBtn.onclick = () => {
+        document.body.classList.toggle("light");
+        const isLight = document.body.classList.contains("light");
+        localStorage.setItem("theme", isLight ? "light" : "dark");
+        themeBtn.textContent = isLight ? "Dark mode" : "Light mode";
+      };
+    })();
+
+    function saveNameIfWanted() {
+      if (!rememberBox.checked) { localStorage.removeItem("hunterToken"); localStorage.removeItem("modToken"); }
+    }
+
+    let nameIsModded = false;
+    function updateHunterBox() {
+      const isH = nameInput.value.trim().toLowerCase() === "hunter";
+      const haveToken = !!localStorage.getItem("hunterToken");
+      hunterCodeInput.style.display = (isH && !haveToken) ? "block" : "none";
+    }
+    function updateModBox() {
+      const haveToken = !!localStorage.getItem("modToken");
+      modCodeInput.style.display = (nameIsModded && !haveToken) ? "block" : "none";
+    }
+    hunterCodeInput.addEventListener("keydown", (e) => { if (e.key === "Enter") joinCall(); });
+    modCodeInput.addEventListener("keydown", (e) => { if (e.key === "Enter") joinCall(); });
+
+    let modCheckTimer = null;
+    function checkModName() {
+      clearTimeout(modCheckTimer);
+      modCheckTimer = setTimeout(() => {
+        const n = nameInput.value.trim();
+        if (window.__peek && window.__peek.readyState === 1 && n) window.__peek.send(JSON.stringify({ type: "checkmod", name: n }));
+        else { nameIsModded = false; updateModBox(); }
+      }, 300);
+    }
+
+    (function decorate() {
+      const lights = document.getElementById("lights");
+      for (let i = 0; i < 28; i++) { const b = document.createElement("div"); b.className = "bulb"; lights.appendChild(b); }
+      const snow = document.getElementById("snow");
+      for (let i = 0; i < 70; i++) {
+        const f = document.createElement("div");
+        f.className = "flake";
+        const size = 2 + Math.random() * 5;
+        f.style.width = size + "px"; f.style.height = size + "px";
+        f.style.left = Math.random() * 100 + "%";
+        f.style.animationDuration = 6 + Math.random() * 9 + "s";
+        f.style.animationDelay = -Math.random() * 12 + "s";
+        snow.appendChild(f);
+      }
+    })();
+
+    (function decorateCall() {
+      const cl = document.getElementById("callLights");
+      for (let i = 0; i < 28; i++) { const b = document.createElement("div"); b.className = "bulb"; cl.appendChild(b); }
+      const cs = document.getElementById("callSnow");
+      for (let i = 0; i < 50; i++) {
+        const f = document.createElement("div");
+        f.className = "flake";
+        const size = 2 + Math.random() * 4;
+        f.style.width = size + "px"; f.style.height = size + "px";
+        f.style.left = Math.random() * 100 + "%";
+        f.style.animationDuration = 7 + Math.random() * 9 + "s";
+        f.style.animationDelay = -Math.random() * 12 + "s";
+        cs.appendChild(f);
+      }
+    })();
+
+    (function countdown() {
+      const el = document.getElementById("countdown");
+      function tick() {
+        const now = new Date();
+        let xmas = new Date(now.getFullYear(), 11, 25);
+        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+        const days = Math.round((xmas - today) / 86400000);
+        if (days === 0) el.textContent = "\u{1F384} Merry Christmas! \u{1F384}";
+        else if (days < 0) {
+          xmas = new Date(now.getFullYear() + 1, 11, 25);
+          const d2 = Math.round((xmas - today) / 86400000);
+          el.textContent = "\u{1F384} " + d2 + " days until Christmas";
+        } else el.textContent = "\u{1F384} " + days + (days === 1 ? " day" : " days") + " until Christmas";
+      }
+      tick();
+      setInterval(tick, 3600000);
+    })();
+
+    let meetingStart = null, timerInterval = null;
+    function fmtDuration(ms) {
+      const s = Math.max(0, Math.floor(ms / 1000));
+      const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+      const mm = (h ? String(m).padStart(2, "0") : String(m));
+      return (h ? h + ":" : "") + mm + ":" + String(sec).padStart(2, "0");
+    }
+    function startTimer(startMs) {
+      meetingStart = startMs;
+      timerEl.style.display = "block";
+      clearInterval(timerInterval);
+      const tick = () => { timerEl.textContent = "Meeting time: " + fmtDuration(Date.now() - meetingStart); };
+      tick();
+      timerInterval = setInterval(tick, 1000);
+    }
+
+    function showSanta(name) {
+      const banner = document.getElementById("santaBanner");
+      banner.textContent = "\u{1F385} Secret Santa: " + name + "! \u{1F381}";
+      banner.style.display = "block";
+      ding();
+      const tiles = [...document.querySelectorAll(".tile")];
+      tiles.forEach((t) => {
+        const lab = t.querySelector(".label");
+        if (lab && lab.textContent.indexOf(name) !== -1) {
+          for (let i = 0; i < 5; i++) setTimeout(() => floatEmoji(t.id.replace("tile-", ""), i % 2 ? "\u{1F381}" : "\u{1F384}"), i * 250);
+        }
+      });
+      setTimeout(() => { banner.style.display = "none"; }, 5000);
+    }
+
+    let announceTimer = null;
+    function showAnnouncement(text) {
+      const b = document.getElementById("announceBanner");
+      b.textContent = "\u{1F4E2} " + text;
+      b.style.display = "block";
+      ding();
+      clearTimeout(announceTimer);
+      announceTimer = setTimeout(() => { b.style.display = "none"; }, 8000);
+    }
+
+    roomSelect.onchange = () => {
+      codeInput.style.display = roomSelect.value === "room3" ? "block" : "none";
+      errorBox.textContent = "";
+    };
+        const peers = {};
+    let ws, rawStream, localStream, myId, myName = "", screenStream = null, chatOnlyMode = false;
+    let isHost = false, isFullHost = false;
+    let hostForced = { mute: false, cam: false, share: false, chat: false };
+    let roomLocks = { mute: false, cam: false, share: false, chat: false };
+    const rtcConfig = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+
+    let audioCtx = null;
+    function tone(freqs, vol) {
+      try {
+        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+        const now = audioCtx.currentTime;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = "sine";
+        freqs.forEach((f, i) => osc.frequency.setValueAtTime(f, now + i * 0.1));
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(vol, now + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.1 * freqs.length + 0.3);
+        osc.connect(gain); gain.connect(audioCtx.destination);
+        osc.start(now); osc.stop(now + 0.1 * freqs.length + 0.35);
+      } catch (e) {}
+    }
+    const ding = () => tone([880, 1175], 0.25);
+    const joinSound = () => tone([523, 784], 0.2);
+    const leaveSound = () => tone([784, 523], 0.2);
+
+    function colorFor(name) {
+      let h = 0;
+      for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) % 360;
+      return "hsl(" + h + ", 75%, 62%)";
+    }
+
+    function showToast(name, text) {
+      const t = document.createElement("div");
+      t.className = "toast";
+      t.style.borderLeftColor = colorFor(name);
+      const b = document.createElement("b");
+      b.textContent = name; b.style.color = colorFor(name);
+      const s = document.createElement("span");
+      s.textContent = text.length > 80 ? text.slice(0, 80) + "..." : text;
+      t.appendChild(b); t.appendChild(s);
+      toasts.appendChild(t);
+      setTimeout(() => t.remove(), 4100);
+    }
+
+    function floatEmoji(tileId, emoji) {
+      const tile = document.getElementById("tile-" + tileId);
+      if (!tile) return;
+      const f = document.createElement("div");
+      f.className = "float";
+      f.textContent = emoji;
+      f.style.left = 15 + Math.random() * 65 + "%";
+      tile.appendChild(f);
+      setTimeout(() => f.remove(), 2500);
+    }
+    function addHostBar(tile, id) {
+      if (id === "me" || tile.querySelector(".hostBar")) return;
+      const bar = document.createElement("div");
+      bar.className = "hostBar";
+      const defs = [["mute", "Mute"], ["cam", "Cam off"], ["share", "No share"], ["chat", "No chat"], ["kick", "Kick"], ["ban", "Ban"]];
+      defs.forEach(([action, label]) => {
+        const b = document.createElement("button");
+        b.textContent = label;
+        b.dataset.action = action;
+        b.onclick = () => {
+          if (action === "kick") {
+            if (confirm("Kick this person?")) ws.send(JSON.stringify({ type: "hostkick", target: id }));
+          } else if (action === "ban") {
+            if (confirm("Ban this person's device until you unban it?")) ws.send(JSON.stringify({ type: "hostban", target: id }));
+          } else {
+            const on = !b.classList.contains("on");
+            b.classList.toggle("on", on);
+            ws.send(JSON.stringify({ type: "hostforce", target: id, action, on }));
+          }
+        };
+        bar.appendChild(b);
+      });
+      tile.appendChild(bar);
+    }
+
+    const camOffState = {};
+    const micMutedState = {};
+    function addTile(id, name, stream, muted, camOff) {
+      let tile = document.getElementById("tile-" + id);
+      if (!tile) {
+        tile = document.createElement("div");
+        tile.className = "tile";
+        tile.id = "tile-" + id;
+        tile.innerHTML = "<video autoplay playsinline></video><div class='avatar'><div></div></div><​span class='leavingBadge'>Leaving...<​/span><​span class='label'><​/span><​span class='micIcon'>\u{1F507}<​/span>";
+        videos.appendChild(tile);
+      }
+      addHostBar(tile, id);
+      const v = tile.querySelector("video");
+      v.srcObject = stream;
+      v.muted = !!muted;
+      tile.querySelector(".label").textContent = name;
+      const letter = tile.querySelector(".avatar div");
+      const baseName = name.replace(" (you)", "").replace("You (sharing screen)", myName);
+      letter.textContent = (baseName.trim()[0] || "?").toUpperCase();
+      letter.style.background = colorFor(baseName);
+      if (camOff !== undefined) camOffState[id] = camOff;
+      tile.classList.toggle("camoff", !!camOffState[id]);
+      tile.classList.toggle("muted", !!micMutedState[id]);
+      applyAvatarColor(id, nameColors[id]);
+    }
+
+    function removeTile(id) {
+      const t = document.getElementById("tile-" + id);
+      if (t) t.remove();
+      delete camOffState[id];
+      delete micMutedState[id];
+      if (peers[id]) { peers[id].close(); delete peers[id]; }
+    }
+
+    function makePeer(id, name) {
+      const pc = new RTCPeerConnection(rtcConfig);
+      peers[id] = pc;
+      localStream.getTracks().forEach((t) => pc.addTrack(t, localStream));
+      pc.onicecandidate = (e) => {
+        if (e.candidate) ws.send(JSON.stringify({ type: "ice", to: id, candidate: e.candidate }));
+      };
+      pc.ontrack = (e) => addTile(id, name, e.streams[0], false);
+      let leavingTimer = null;
+      const setLeaving = (on) => {
+        const tile = document.getElementById("tile-" + id);
+        if (tile) tile.classList.toggle("leaving", on);
+      };
+      const checkState = () => {
+        const s = pc.connectionState || pc.iceConnectionState;
+        clearTimeout(leavingTimer);
+        if (s === "disconnected" || s === "failed" || s === "closed") {
+          leavingTimer = setTimeout(() => setLeaving(true), 800);
+        } else {
+          setLeaving(false);
+        }
+      };
+      pc.onconnectionstatechange = checkState;
+      pc.oniceconnectionstatechange = checkState;
+      return pc;
+    }
+
+    let meterCtx = null, meterTimer = null, iAmSpeaking = false;
+    function startSpeakingMeter() {
+      try {
+        meterCtx = new (window.AudioContext || window.webkitAudioContext)();
+        const src = meterCtx.createMediaStreamSource(new MediaStream([rawStream.getAudioTracks()[0]]));
+        const analyser = meterCtx.createAnalyser();
+        analyser.fftSize = 512;
+        src.connect(analyser);
+        const data = new Uint8Array(analyser.fftSize);
+        let quietFor = 0;
+        meterTimer = setInterval(() => {
+          const track = rawStream.getAudioTracks()[0];
+          let loud = false;
+          if (track && track.enabled) {
+            analyser.getByteTimeDomainData(data);
+            let peak = 0;
+            for (let i = 0; i < data.length; i++) peak = Math.max(peak, Math.abs(data[i] - 128));
+            loud = peak > 14;
+          }
+          if (loud) quietFor = 0; else quietFor += 100;
+          const nowSpeaking = loud || (iAmSpeaking && quietFor < 400);
+          if (nowSpeaking !== iAmSpeaking) {
+            iAmSpeaking = nowSpeaking;
+            const t = document.getElementById("tile-me");
+            if (t) t.classList.toggle("speaking", iAmSpeaking);
+            if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "speaking", on: iAmSpeaking }));
+          }
+        }, 100);
+      } catch (e) {}
+    }
+    function sendMicState() {
+      const t = rawStream && rawStream.getAudioTracks()[0];
+      if (!t) return;
+      micMutedState.me = !t.enabled;
+      const tile = document.getElementById("tile-me");
+      if (tile) tile.classList.toggle("muted", !t.enabled);
+      if (!t.enabled && iAmSpeaking) {
+        iAmSpeaking = false;
+        if (tile) tile.classList.remove("speaking");
+        ws.send(JSON.stringify({ type: "speaking", on: false }));
+      }
+      ws.send(JSON.stringify({ type: "micstate", off: !t.enabled }));
+    }
+
+    let bgMode = "none", bgImage = null, segmenter = null, bgCanvas = null, bgCtx = null, bgVideo = null, bgRunning = false, bgOutStream = null;
+    function setOutgoingVideo(track) {
+      Object.values(peers).forEach((pc) => {
+        const sender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+        if (sender) sender.replaceTrack(track);
+      });
+    }
+    function currentCameraTrack() {
+      return bgOutStream ? bgOutStream.getVideoTracks()[0] : rawStream.getVideoTracks()[0];
+    }
+    async function startBackground(mode) {
+      bgMode = mode;
+      if (mode === "none") {
+        bgRunning = false;
+        bgOutStream = null;
+        localStream = new MediaStream([rawStream.getVideoTracks()[0], rawStream.getAudioTracks()[0]]);
+        if (!screenStream) setOutgoingVideo(rawStream.getVideoTracks()[0]);
+        addTile("me", myName + " (you)", localStream, true);
+        return;
+      }
+      if (typeof SelfieSegmentation === "undefined") { showToast("Background", "Background tool could not load."); return; }
+      if (!segmenter) {
+        segmenter = new SelfieSegmentation({ locateFile: (f) => "https://cdn.jsdelivr.net/npm/@mediapipe/selfie_segmentation@0.1/" + f });
+        segmenter.setOptions({ modelSelection: 1 });
+        segmenter.onResults(drawBackgroundFrame);
+        bgVideo = document.createElement("video");
+        bgVideo.muted = true; bgVideo.playsInline = true;
+        bgVideo.srcObject = new MediaStream([rawStream.getVideoTracks()[0]]);
+        await bgVideo.play();
+        bgCanvas = document.createElement("canvas");
+        bgCanvas.width = 640; bgCanvas.height = 480;
+        bgCtx = bgCanvas.getContext("2d");
+      }
+      bgOutStream = bgCanvas.captureStream(24);
+      localStream = new MediaStream([bgOutStream.getVideoTracks()[0], rawStream.getAudioTracks()[0]]);
+      if (!screenStream) setOutgoingVideo(bgOutStream.getVideoTracks()[0]);
+      addTile("me", myName + " (you)", localStream, true);
+      if (!bgRunning) { bgRunning = true; bgLoop(); }
+    }
+    async function bgLoop() {
+      if (!bgRunning) return;
+      try { await segmenter.send({ image: bgVideo }); } catch (e) {}
+      requestAnimationFrame(bgLoop);
+    }
+    function drawBackgroundFrame(results) {
+      const w = bgCanvas.width, h = bgCanvas.height;
+      bgCtx.save();
+      bgCtx.clearRect(0, 0, w, h);
+      bgCtx.drawImage(results.segmentationMask, 0, 0, w, h);
+      bgCtx.globalCompositeOperation = "source-in";
+      bgCtx.drawImage(results.image, 0, 0, w, h);
+      bgCtx.globalCompositeOperation = "destination-over";
+      if (bgMode === "image" && bgImage) bgCtx.drawImage(bgImage, 0, 0, w, h);
+      else { bgCtx.filter = "blur(14px)"; bgCtx.drawImage(results.image, 0, 0, w, h); bgCtx.filter = "none"; }
+      bgCtx.restore();
+    }
+
+    function openGalleryDb() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open("friendsCallGallery", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("pics", { keyPath: "id", autoIncrement: true });
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    }
+    async function galleryAll() {
+      try {
+        const db = await openGalleryDb();
+        return await new Promise((resolve) => {
+          const r = db.transaction("pics").objectStore("pics").getAll();
+          r.onsuccess = () => resolve(r.result || []);
+          r.onerror = () => resolve([]);
+        });
+      } catch (e) { return []; }
+    }
+    async function galleryAdd(dataUrl) {
+      try {
+        const db = await openGalleryDb();
+        await new Promise((resolve) => {
+          const tx = db.transaction("pics", "readwrite");
+          tx.objectStore("pics").add({ data: dataUrl });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch (e) {}
+    }
+    async function galleryDelete(id) {
+      try {
+        const db = await openGalleryDb();
+        await new Promise((resolve) => {
+          const tx = db.transaction("pics", "readwrite");
+          tx.objectStore("pics").delete(id);
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => resolve();
+        });
+      } catch (e) {}
+    }
+    function shrinkImage(file) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const c = document.createElement("canvas");
+          c.width = 640; c.height = 480;
+          c.getContext("2d").drawImage(img, 0, 0, 640, 480);
+          resolve(c.toDataURL("image/jpeg", 0.8));
+        };
+        img.src = URL.createObjectURL(file);
+      });
+    }
+    async function renderGallery() {
+      const box = document.getElementById("bgGallery");
+      box.innerHTML = "";
+      const pics = await galleryAll();
+      pics.forEach((p) => {
+        const wrap = document.createElement("div");
+        wrap.className = "thumbWrap";
+        const im = document.createElement("img");
+        im.src = p.data;
+        im.className = "thumb";
+        im.onclick = () => {
+          const i = new Image();
+          i.onload = () => { bgImage = i; startBackground("image"); bgPanel.style.display = "none"; };
+          i.src = p.data;
+        };
+        const x = document.createElement("button");
+        x.className = "thumbX";
+        x.textContent = "X";
+        x.onclick = async (ev) => { ev.stopPropagation(); await galleryDelete(p.id); renderGallery(); };
+        wrap.appendChild(im); wrap.appendChild(x);
+        box.appendChild(wrap);
+      });
+    }
+    document.getElementById("bgBtn").onclick = () => {
+      const opening = bgPanel.style.display !== "flex";
+      bgPanel.style.display = opening ? "flex" : "none";
+      if (opening) renderGallery();
+    };
+    document.getElementById("bgNone").onclick = () => { startBackground("none"); bgPanel.style.display = "none"; };
+    document.getElementById("bgBlur").onclick = () => { startBackground("blur"); bgPanel.style.display = "none"; };
+    document.getElementById("bgFile").onchange = async (e) => {
+      const file = e.target.files[0];
+      e.target.value = "";
+      if (!file) return;
+      const small = await shrinkImage(file);
+      await galleryAdd(small);
+      renderGallery();
+    };
+
+    const msgEls = {};
+    function addMessage(m) {
+      const div = document.createElement("div");
+      div.className = "msg";
+      const who = document.createElement("b");
+      who.textContent = m.name + ": ";
+      applyNameColor(who, m.color);
+      if (!m.color) who.style.color = colorFor(m.name);
+      const text = document.createElement("span");
+      text.textContent = m.text || "";
+      let pic = null;
+      if (m.image) {
+        pic = document.createElement("img");
+        pic.src = m.image;
+        pic.onload = () => { messagesBox.scrollTop = messagesBox.scrollHeight; };
+      }
+      const rb = document.createElement("button");
+      rb.className = "reactBtn";
+      rb.textContent = "\u{1F642}";
+      rb.title = "React";
+      const reacts = document.createElement("div");
+      reacts.className = "msgReacts";
+      const mini = document.createElement("div");
+      mini.className = "miniPicker";
+      EMOJIS.forEach((em) => {
+        const eb = document.createElement("button");
+        eb.textContent = em;
+        eb.onclick = (ev) => {
+          ev.stopPropagation();
+          ws.send(JSON.stringify({ type: "msgreact", msgId: m.msgId, emoji: em }));
+          mini.style.display = "none";
+        };
+        mini.appendChild(eb);
+      });
+      rb.onclick = (ev) => {
+        ev.stopPropagation();
+        const open = mini.style.display === "flex";
+        document.querySelectorAll(".miniPicker").forEach((p) => { p.style.display = "none"; });
+        mini.style.display = open ? "none" : "flex";
+      };
+      div.appendChild(who); div.appendChild(text); if (pic) div.appendChild(pic); div.appendChild(rb); div.appendChild(mini); div.appendChild(reacts);
+      messagesBox.appendChild(div);
+      messagesBox.scrollTop = messagesBox.scrollHeight;
+      msgEls[m.msgId] = { reacts, counts: {} };
+      (m.reacts || []).forEach((r) => applyMsgReact(m.msgId, r.emoji, r.count));
+    }
+    function applyMsgReact(msgId, emoji, count) {
+      const entry = msgEls[msgId];
+      if (!entry) return;
+      entry.counts[emoji] = count;
+      entry.reacts.textContent = Object.keys(entry.counts).map((e) => e + " " + entry.counts[e]).join("   ");
+    }
+
+    async function startShare() {
+      if (roomLocks.share || hostForced.share) { showToast("Host", "Screen sharing is turned off for you."); return; }
+      try { screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true }); } catch (e) { return; }
+      const screenTrack = screenStream.getVideoTracks()[0];
+      setOutgoingVideo(screenTrack);
+      addTile("me", "You (sharing screen)", new MediaStream([screenTrack]), true, false);
+      shareBtn.textContent = "Stop sharing";
+      screenTrack.onended = stopShare;
+    }
+    function stopShare() {
+      if (!screenStream) return;
+      screenStream.getTracks().forEach((t) => t.stop());
+      screenStream = null;
+      setOutgoingVideo(currentCameraTrack());
+      addTile("me", myName + " (you)", localStream, true, !rawStream.getVideoTracks()[0].enabled);
+      shareBtn.textContent = "Share screen";
+    }
+
+    function leaveCall() {
+      Object.keys(peers).forEach((id) => { peers[id].close(); delete peers[id]; });
+      bgRunning = false;
+      clearInterval(meterTimer);
+      if (screenStream) screenStream.getTracks().forEach((t) => t.stop());
+      if (rawStream) rawStream.getTracks().forEach((t) => t.stop());
+      if (ws) { ws.onclose = null; ws.close(); }
+      location.reload();
+    }
+
+    function connect(name, wantCall) {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      ws = new WebSocket(proto + "://" + location.host);
+      ws.onopen = () => {
+        ws.send(JSON.stringify({
+          type: "join", room: roomSelect.value, name,
+          code: codeInput.value.trim(),
+          hunterCode: hunterCodeInput.value.trim(),
+          hunterToken: localStorage.getItem("hunterToken") || "",
+          modCode: modCodeInput.value.trim(),
+          modToken: localStorage.getItem("modToken") || "",
+          deviceId,
+          chatOnly: !wantCall
+        }));
+      };
+      ws.onclose = () => { if (document.getElementById("call").style.display === "flex") location.reload(); };
+      ws.onmessage = onServerMessage;
+    }
+
+    async function joinCall() {
+      if (!currentUser) return;
+      const name = currentUser.username;
+      myName = name; saveNameIfWanted(); chatOnlyMode = false;
+      errorBox.textContent = "";
+      try {
+        rawStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: true });
+      } catch (e) {
+        errorBox.textContent = "Allow camera and microphone to join.";
+        return;
+      }
+      localStream = rawStream;
+      connect(name, true);
+    }
+
+    function joinChatOnly() {
+      if (!currentUser) return;
+      const name = currentUser.username;
+      myName = name; saveNameIfWanted(); chatOnlyMode = true;
+      errorBox.textContent = "";
+      connect(name, false);
+    }
+
+    function showRoomList(rooms) {
+      const el = document.getElementById("roomList");
+      el.innerHTML = "";
+      ["room1", "room2", "room3"].forEach((r, i) => {
+        const who = rooms[r] || [];
+        const line = document.createElement("div");
+        line.textContent = "Room " + (i + 1) + ": " + (who.length ? who.length + " in call (" + who.join(", ") + ")" : "empty");
+        el.appendChild(line);
+      });
+    }
+    function applyForce(action, on) {
+      hostForced[action] = on;
+      if (action === "mute" && rawStream) {
+        const t = rawStream.getAudioTracks()[0];
+        if (on) { t.enabled = false; document.getElementById("mute").textContent = "Unmute"; sendMicState(); showToast("Host", "You were muted by the host."); }
+        else showToast("Host", "You can unmute yourself again.");
+      }
+      if (action === "cam" && rawStream) {
+        const t = rawStream.getVideoTracks()[0];
+        if (on) {
+          t.enabled = false;
+          document.getElementById("cam").textContent = "Camera on";
+          addTile("me", myName + " (you)", localStream, true, true);
+          ws.send(JSON.stringify({ type: "camstate", off: true }));
+          showToast("Host", "Your camera was turned off by the host.");
+        } else showToast("Host", "You can turn your camera on again.");
+      }
+      if (action === "share") {
+        if (on && screenStream) stopShare();
+        showToast("Host", on ? "Screen sharing is turned off for you." : "You can share your screen again.");
+      }
+      if (action === "chat") {
+        showToast("Host", on ? "Chat is turned off for you." : "You can chat again.");
+      }
+    }
+
+    function chatBlocked() {
+      return !isHost && (hostForced.chat || roomLocks.chat);
+    }
+
+    function renderBanned(list) {
+      const box = document.getElementById("bannedList");
+      box.innerHTML = "";
+      if (!list.length) { box.textContent = "Nobody is banned."; return; }
+      list.forEach((b) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        const s = document.createElement("span");
+        s.textContent = b.name;
+        const btn = document.createElement("button");
+        btn.textContent = "Unban";
+        btn.onclick = () => ws.send(JSON.stringify({ type: "hostunban", deviceId: b.deviceId }));
+        row.appendChild(s); row.appendChild(btn);
+        box.appendChild(row);
+      });
+    }
+    function renderBanLog(list) {
+      const box = document.getElementById("banLogList");
+      box.innerHTML = "";
+      if (!list.length) { box.textContent = "Nothing yet."; return; }
+      list.slice().reverse().forEach((e) => {
+        const row = document.createElement("div");
+        row.className = "row";
+        row.textContent = e.action + ": " + e.name + " (" + new Date(e.at).toLocaleString() + ")";
+        box.appendChild(row);
+      });
+    }
+
+    function renderPoll(p) {
+      const box = document.getElementById("pollBox");
+      if (!p) { box.style.display = "none"; return; }
+      box.style.display = "block";
+      document.getElementById("pollQ").textContent = p.question;
+      const opts = document.getElementById("pollOpts");
+      opts.innerHTML = "";
+      const total = p.counts.reduce((a, b) => a + b, 0);
+      p.options.forEach((o, i) => {
+        const btn = document.createElement("button");
+        btn.className = "opt" + (p.myVote === i ? " mine" : "");
+        const pct = total ? Math.round((p.counts[i] / total) * 100) : 0;
+        const fill = document.createElement("div");
+        fill.className = "fill";
+        fill.style.width = pct + "%";
+        const txt = document.createElement("div");
+        txt.className = "txt";
+        const a = document.createElement("span"); a.textContent = o;
+        const b = document.createElement("span"); b.textContent = p.counts[i] + " (" + pct + "%)";
+        txt.appendChild(a); txt.appendChild(b);
+        btn.appendChild(fill); btn.appendChild(txt);
+        btn.onclick = () => ws.send(JSON.stringify({ type: "pollvote", option: i }));
+        opts.appendChild(btn);
+      });
+    }
+        async function onServerMessage(event) {
+      const msg = JSON.parse(event.data);
+
+      if (msg.type === "rooms") { showRoomList(msg.rooms); return; }
+
+      if (msg.type === "error") {
+        errorBox.textContent = msg.message;
+        if (msg.clearToken) { localStorage.removeItem("hunterToken"); updateHunterBox(); }
+        if (msg.clearModToken) { localStorage.removeItem("modToken"); updateModBox(); }
+        if (msg.needModCode) { nameIsModded = true; updateModBox(); }
+        if (rawStream) rawStream.getTracks().forEach((t) => t.stop());
+        ws.onclose = null; ws.close();
+        return;
+      }
+
+      if (msg.type === "kicked") { alert("You were removed from the call by the host."); leaveCall(); return; }
+      if (msg.type === "banned") { alert("You have been banned by the host."); leaveCall(); return; }
+      if (msg.type === "santa") { showSanta(msg.name); return; }
+      if (msg.type === "announce") { showAnnouncement(msg.text); return; }
+      if (msg.type === "force") { applyForce(msg.action, !!msg.on); return; }
+      if (msg.type === "bans") { renderBanned(msg.banned); renderBanLog(msg.log); return; }
+      if (msg.type === "poll") { renderPoll(msg.poll); return; }
+      if (msg.type === "hunterToken") { if (rememberBox.checked) localStorage.setItem("hunterToken", msg.token); return; }
+      if (msg.type === "modToken") { if (rememberBox.checked) localStorage.setItem("modToken", msg.token); return; }
+      if (msg.type === "modcheck") { nameIsModded = !!msg.modded; updateModBox(); return; }
+      if (msg.type === "modnotice") { showToast("Host", msg.text); return; }
+
+      if (msg.type === "locks") {
+        const before = roomLocks;
+        roomLocks = msg.locks;
+        if (!isHost) {
+          if (roomLocks.mute && !before.mute && rawStream) {
+            rawStream.getAudioTracks()[0].enabled = false;
+            document.getElementById("mute").textContent = "Unmute";
+            sendMicState();
+            showToast("Host", "Everyone was muted by the host.");
+          }
+          if (roomLocks.cam && !before.cam && rawStream) {
+            rawStream.getVideoTracks()[0].enabled = false;
+            document.getElementById("cam").textContent = "Camera on";
+            addTile("me", myName + " (you)", localStream, true, true);
+            ws.send(JSON.stringify({ type: "camstate", off: true }));
+            showToast("Host", "Everyone's cameras were turned off by the host.");
+          }
+          if (roomLocks.share && !before.share) {
+            if (screenStream) stopShare();
+            showToast("Host", "Screen sharing was turned off for everyone.");
+          }
+          if (roomLocks.chat && !before.chat) showToast("Host", "The chat was locked by the host.");
+          if (!roomLocks.chat && before.chat) showToast("Host", "The chat was unlocked.");
+        }
+        const names = { mute: "hpMute", cam: "hpCam", share: "hpShare", chat: "hpChat" };
+        Object.keys(names).forEach((k) => document.getElementById(names[k]).classList.toggle("on", !!roomLocks[k]));
+        return;
+      }
+
+      if (msg.type === "joined") {
+        myId = msg.id;
+        isHost = !!msg.host;
+        isFullHost = !!msg.fullHost;
+        if (isHost) document.body.classList.add("isHost");
+        if (isFullHost) document.body.classList.add("isFullHost");
+        roomLocks = msg.locks || roomLocks;
+        document.getElementById("join").style.display = "none";
+        document.getElementById("accountBar").style.display = "none";
+        document.getElementById("call").style.display = "flex";
+        document.getElementById("chatTitleText").textContent = "Chat - " + roomSelect.options[roomSelect.selectedIndex].text;
+        startTimer(msg.startedAt || Date.now());
+        if (msg.poll) renderPoll(msg.poll);
+        if (chatOnlyMode) {
+          chatPanel.style.display = "flex";
+          chatPanel.style.width = "100%";
+          document.getElementById("main").style.display = "none";
+          const back = document.createElement("button");
+          back.textContent = "Back";
+          back.style.cssText = "margin:10px;padding:8px 14px;border:none;border-radius:8px;background:#d9435a;color:#fff;cursor:pointer;";
+          back.onclick = leaveCall;
+          chatPanel.insertBefore(back, chatPanel.firstChild);
+        } else {
+          if (!navigator.mediaDevices.getDisplayMedia) shareBtn.style.display = "none";
+          rawStream.getVideoTracks()[0].enabled = false;
+          rawStream.getAudioTracks()[0].enabled = false;
+          document.getElementById("cam").textContent = "Camera on";
+          document.getElementById("mute").textContent = "Unmute";
+          micMutedState.me = true;
+          addTile("me", myName + " (you)", localStream, true, true);
+          ws.send(JSON.stringify({ type: "camstate", off: true }));
+          ws.send(JSON.stringify({ type: "micstate", off: true }));
+          startSpeakingMeter();
+          if (window.__getMyColor && window.__getMyColor()) { setPersonColor("me", window.__getMyColor()); ws.send(JSON.stringify({ type: "setcolor", color: window.__getMyColor() })); }
+        }
+        (msg.history || []).forEach(addMessage);
+        if (!chatOnlyMode) {
+          for (const p of msg.peers) {
+            if (p.camOff !== undefined) camOffState[p.id] = p.camOff;
+            micMutedState[p.id] = p.micOff !== false;
+            if (p.color) nameColors[p.id] = p.color;
+            const pc = makePeer(p.id, p.name);
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            ws.send(JSON.stringify({ type: "offer", to: p.id, offer }));
+          }
+        }
+      }
+
+      if (msg.type === "chat") {
+        addMessage(msg);
+        if (msg.fromId !== myId) {
+          ding();
+          if (chatPanel.style.display !== "flex") showToast(msg.name, msg.text || "sent a picture");
+        }
+      }
+
+      if (msg.type === "msgreact") applyMsgReact(msg.msgId, msg.emoji, msg.count);
+
+      if (msg.type === "typing") {
+        typingBox.textContent = msg.names.length ? msg.names.join(", ") + (msg.names.length > 1 ? " are typing..." : " is typing...") : "";
+      }
+
+      if (msg.type === "camstate") {
+        const tile = document.getElementById("tile-" + msg.id);
+        camOffState[msg.id] = msg.off;
+        if (tile) tile.classList.toggle("camoff", !!msg.off);
+      }
+
+      if (msg.type === "micstate") {
+        const tile = document.getElementById("tile-" + msg.id);
+        micMutedState[msg.id] = !!msg.off;
+        if (tile) {
+          tile.classList.toggle("muted", !!msg.off);
+          if (msg.off) tile.classList.remove("speaking");
+        }
+      }
+
+      if (msg.type === "speaking") {
+        const tile = document.getElementById("tile-" + msg.id);
+        if (tile) tile.classList.toggle("speaking", !!msg.on);
+      }
+
+      if (msg.type === "setcolor") { setPersonColor(msg.id, msg.color); return; }
+      if (msg.type === "peerjoined") joinSound();
+
+      if (msg.type === "react") floatEmoji(msg.fromId === myId ? "me" : msg.fromId, msg.emoji);
+
+      if (msg.type === "offer") {
+        const pc = makePeer(msg.from, msg.name);
+        await pc.setRemoteDescription(msg.offer);
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        ws.send(JSON.stringify({ type: "answer", to: msg.from, answer }));
+        if (screenStream) setOutgoingVideo(screenStream.getVideoTracks()[0]);
+      }
+      if (msg.type === "answer" && peers[msg.from]) {
+        await peers[msg.from].setRemoteDescription(msg.answer);
+        if (screenStream) setOutgoingVideo(screenStream.getVideoTracks()[0]);
+      }
+      if (msg.type === "ice" && peers[msg.from]) {
+        try { await peers[msg.from].addIceCandidate(msg.candidate); } catch {}
+      }
+      if (msg.type === "left") { removeTile(msg.id); leaveSound(); }
+    }
+
+    EMOJIS.forEach((em) => {
+      const b = document.createElement("button");
+      b.textContent = em;
+      b.onclick = () => { ws.send(JSON.stringify({ type: "react", emoji: em })); picker.style.display = "none"; };
+      picker.appendChild(b);
+    });
+    document.getElementById("react").onclick = () => { picker.style.display = picker.style.display === "flex" ? "none" : "flex"; };
+
+    document.getElementById("go").onclick = joinCall;
+    document.getElementById("chatOnly").onclick = joinChatOnly;
+    codeInput.addEventListener("keydown", (e) => { if (e.key === "Enter") joinCall(); });
+
+    document.getElementById("mute").onclick = (e) => {
+      const t = rawStream.getAudioTracks()[0];
+      if (!t.enabled && !isHost && (hostForced.mute || roomLocks.mute)) { showToast("Host", "The host has muted you."); return; }
+      t.enabled = !t.enabled;
+      e.target.textContent = t.enabled ? "Mute" : "Unmute";
+      sendMicState();
+    };
+    document.getElementById("cam").onclick = (e) => {
+      const t = rawStream.getVideoTracks()[0];
+      if (!t.enabled && !isHost && (hostForced.cam || roomLocks.cam)) { showToast("Host", "The host has turned your camera off."); return; }
+      t.enabled = !t.enabled;
+      e.target.textContent = t.enabled ? "Camera off" : "Camera on";
+      addTile("me", myName + " (you)", localStream, true, !t.enabled);
+      ws.send(JSON.stringify({ type: "camstate", off: !t.enabled }));
+    };
+    shareBtn.onclick = () => { if (screenStream) stopShare(); else startShare(); };
+    document.getElementById("chatBtn").onclick = () => {
+      chatPanel.style.display = chatPanel.style.display === "flex" ? "none" : "flex";
+      if (chatPanel.style.display === "flex") {
+        messagesBox.scrollTop = messagesBox.scrollHeight;
+        document.getElementById("chatInput").focus();
+      }
+    };
+
+    document.getElementById("hpSanta").onclick = () => { ws.send(JSON.stringify({ type: "hostsanta" })); hostPanel.style.display = "none"; };
+    document.getElementById("hpAnnounce").onclick = () => {
+      const text = prompt("What should the announcement say?");
+      if (text && text.trim()) ws.send(JSON.stringify({ type: "hostannounce", text: text.trim() }));
+      hostPanel.style.display = "none";
+    };
+    document.getElementById("hpPoll").onclick = () => {
+      const q = prompt("Poll question?");
+      if (!q || !q.trim()) return;
+      const o = prompt("Options, separated by commas (2 to 6). Example: Pizza, Tacos, Burgers");
+      if (!o) return;
+      const options = o.split(",").map((x) => x.trim()).filter(Boolean).slice(0, 6);
+      if (options.length < 2) { showToast("Poll", "A poll needs at least 2 options."); return; }
+      ws.send(JSON.stringify({ type: "hostpoll", question: q.trim(), options }));
+      hostPanel.style.display = "none";
+    };
+    document.getElementById("pollClose").onclick = () => ws.send(JSON.stringify({ type: "hostpollclose" }));
+    document.getElementById("hpRoomCode").onclick = () => {
+      const c = prompt("New Room 3 password (letters or numbers):");
+      if (c && c.trim()) { ws.send(JSON.stringify({ type: "hostroomcode", code: c.trim() })); showToast("Host", "Room 3 password changed."); }
+    };
+    document.getElementById("hpMod").onclick = () => {
+      const n = prompt("What name do you want to mod?");
+      if (n && n.trim()) ws.send(JSON.stringify({ type: "hostmod", name: n.trim() }));
+      hostPanel.style.display = "none";
+    };
+    document.getElementById("hpUnmod").onclick = () => {
+      const n = prompt("What name do you want to unmod?");
+      if (n && n.trim()) ws.send(JSON.stringify({ type: "hostunmod", name: n.trim() }));
+      hostPanel.style.display = "none";
+    };
+    document.getElementById("hostBtn").onclick = () => { hostPanel.style.display = hostPanel.style.display === "flex" ? "none" : "flex"; };
+    [["hpMute", "mute"], ["hpCam", "cam"], ["hpShare", "share"], ["hpChat", "chat"]].forEach(([btnId, key]) => {
+      document.getElementById(btnId).onclick = () => {
+        ws.send(JSON.stringify({ type: "hostlock", key, on: !roomLocks[key] }));
+      };
+    });
+
+    let typingTimer = null, iAmTyping = false;
+    document.getElementById("chatInput").addEventListener("input", () => {
+      if (chatBlocked()) return;
+      if (!iAmTyping) { iAmTyping = true; ws.send(JSON.stringify({ type: "typing", on: true })); }
+      clearTimeout(typingTimer);
+      typingTimer = setTimeout(() => { iAmTyping = false; ws.send(JSON.stringify({ type: "typing", on: false })); }, 1800);
+    });
+    document.getElementById("chatForm").onsubmit = (e) => {
+      e.preventDefault();
+      if (chatBlocked()) { showToast("Host", "Chat is turned off for you."); return; }
+      const input = document.getElementById("chatInput");
+      const text = input.value.trim();
+      if (!text) return;
+      ws.send(JSON.stringify({ type: "chat", text }));
+      input.value = "";
+      iAmTyping = false;
+      ws.send(JSON.stringify({ type: "typing", on: false }));
+    };
+    document.getElementById("picFile").onchange = (e) => {
+      const file = e.target.files[0];
+      e.target.value = "";
+      if (chatBlocked()) { showToast("Host", "Chat is turned off for you."); return; }
+      if (!file || !file.type.startsWith("image/")) return;
+      if (file.size > 2 * 1024 * 1024) { showToast("Picture", "That picture is over 2 MB. Try a smaller one."); return; }
+      const reader = new FileReader();
+      reader.onload = () => ws.send(JSON.stringify({ type: "chat", text: "", image: reader.result }));
+      reader.readAsDataURL(file);
+    };
+    document.addEventListener("click", () => {
+      document.querySelectorAll(".miniPicker").forEach((p) => { p.style.display = "none"; });
+    });
+    document.getElementById("leave").onclick = leaveCall;
+    document.getElementById("chatClose").onclick = () => {
+      if (chatOnlyMode) { leaveCall(); return; }
+      chatPanel.style.display = "none";
+    };
+    document.getElementById("hostClose").onclick = () => { hostPanel.style.display = "none"; };
+    window.addEventListener("beforeunload", () => { if (ws) ws.close(); });
+
+    // ---- color wheel: saved with Remember me, shown to everyone ----
+    const nameColors = {};
+    function applyNameColor(el, color) {
+      el.classList.remove("goldText");
+      el.style.color = "";
+      if (color === "gold") el.classList.add("goldText");
+      else if (color) el.style.color = color;
+    }
+    function applyAvatarColor(id, color) {
+      const tile = document.getElementById("tile-" + id);
+      if (!tile) return;
+      const circle = tile.querySelector(".avatar div");
+      if (!circle) return;
+      circle.classList.remove("goldBg");
+      if (color === "gold") { circle.style.background = ""; circle.classList.add("goldBg"); }
+      else if (color) circle.style.background = color;
+    }
+    function setPersonColor(id, color) {
+      nameColors[id] = color || "";
+      applyAvatarColor(id, color);
+    }
+    (function colorWheel() {
+      const panel = document.getElementById("colorPanel");
+      const wheel = document.getElementById("colorWheel");
+      const light = document.getElementById("colorLight");
+      const btn = document.getElementById("colorBtn");
+      const ctx = wheel.getContext("2d");
+      const R = 90;
+      let myColor = "";
+
+      function drawWheel() {
+        const img = ctx.createImageData(180, 180);
+        const l = Number(light.value);
+        for (let y = 0; y < 180; y++) {
+          for (let x = 0; x < 180; x++) {
+            const dx = x - R, dy = y - R;
+            const dist = Math.sqrt(dx * dx + dy * dy);
+            const i = (y * 180 + x) * 4;
+            if (dist > R) { img.data[i + 3] = 0; continue; }
+            const h = (Math.atan2(dy, dx) * 180 / Math.PI + 360) % 360;
+            const s = (dist / R) * 100;
+            const rgb = hslToRgb(h, s, l);
+            img.data[i] = rgb[0]; img.data[i + 1] = rgb[1]; img.data[i + 2] = rgb[2]; img.data[i + 3] = 255;
+          }
+        }
+        ctx.putImageData(img, 0, 0);
+      }
+      function hslToRgb(h, s, l) {
+        s /= 100; l /= 100;
+        const k = (n) => (n + h / 30) % 12;
+        const a = s * Math.min(l, 1 - l);
+        const f = (n) => l - a * Math.max(-1, Math.min(k(n) - 3, Math.min(9 - k(n), 1)));
+        return [Math.round(f(0) * 255), Math.round(f(8) * 255), Math.round(f(4) * 255)];
+      }
+      function toHex(rgb) {
+        return "#" + rgb.map((v) => v.toString(16).padStart(2, "0")).join("");
+      }
+
+      function chooseColor(c, save) {
+        myColor = c;
+        if (c === "gold") {
+          document.documentElement.style.setProperty("--accent", "#ffd700");
+          btn.style.background = "linear-gradient(90deg, #b8860b, #ffd700, #fff6b0, #ffd700, #b8860b)";
+          btn.style.color = "#3a2a00";
+        } else if (c) {
+          document.documentElement.style.setProperty("--accent", c);
+          btn.style.background = c;
+          btn.style.color = "#fff";
+        } else {
+          document.documentElement.style.removeProperty("--accent");
+          btn.style.background = "";
+          btn.style.color = "";
+        }
+        if (typeof myId !== "undefined" && myId) setPersonColor("me", c);
+        if (typeof ws !== "undefined" && ws && ws.readyState === 1) ws.send(JSON.stringify({ type: "setcolor", color: c }));
+        if (save) {
+          if (rememberBox.checked && c) localStorage.setItem("accentColor", c);
+          else if (!c) localStorage.removeItem("accentColor");
+        }
+      }
+      window.__chooseColor = chooseColor;
+      window.__getMyColor = () => myColor;
+
+      function pickAt(e) {
+        const rect = wheel.getBoundingClientRect();
+        const x = (e.clientX - rect.left) * (180 / rect.width);
+        const y = (e.clientY - rect.top) * (180 / rect.height);
+        const dx = x - R, dy = y - R;
+        if (Math.sqrt(dx * dx + dy * dy) > R) return;
+        const px = ctx.getImageData(Math.max(0, Math.min(179, Math.round(x))), Math.max(0, Math.min(179, Math.round(y))), 1, 1).data;
+        chooseColor(toHex([px[0], px[1], px[2]]), true);
+      }
+      let dragging = false;
+      wheel.addEventListener("pointerdown", (e) => { dragging = true; pickAt(e); });
+      wheel.addEventListener("pointermove", (e) => { if (dragging) pickAt(e); });
+      window.addEventListener("pointerup", () => { dragging = false; });
+      light.addEventListener("input", drawWheel);
+
+      document.getElementById("goldBtn").onclick = () => chooseColor("gold", true);
+      document.getElementById("colorReset").onclick = () => chooseColor("", true);
+      btn.onclick = () => { panel.style.display = panel.style.display === "flex" ? "none" : "flex"; };
+
+      drawWheel();
+
+      const savedColor = localStorage.getItem("accentColor");
+      if (savedColor) chooseColor(savedColor, false);
+
+      function syncSavedColor() {
+        if (rememberBox.checked && myColor) localStorage.setItem("accentColor", myColor);
+        else if (!rememberBox.checked) localStorage.removeItem("accentColor");
+      }
+      document.getElementById("go").addEventListener("click", syncSavedColor);
+      document.getElementById("chatOnly").addEventListener("click", syncSavedColor);
+      rememberBox.addEventListener("change", syncSavedColor);
+    })();
+
+    // the small connection that shows who is in each room on the join screen
+    (function watchRooms() {
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      const peek = new WebSocket(proto + "://" + location.host);
+      peek.onopen = () => { peek.send(JSON.stringify({ type: "watchrooms" })); checkModName(); };
+      peek.onmessage = (e) => {
+        const m = JSON.parse(e.data);
+        if (m.type === "rooms") showRoomList(m.rooms);
+        if (m.type === "modcheck") { nameIsModded = !!m.modded; updateModBox(); }
+      };
+      window.__peek = peek;
+    })();
+  <​/script>
+<​/body>
+<​/html>`;
+app.get("/", (req, res) => res.type("html").send(PAGE));
+
 const PORT = process.env.PORT || 3000;
-server.listen(PORT, () => console.log('Chest Explorer 3D running on port ' + PORT));
+setupDatabase()
+  .then(() => {
+    server.listen(PORT, () => console.log("Running on port " + PORT));
+  })
+  .catch((e) => {
+    console.log("Database setup failed:", e.message);
+    process.exit(1);
+  });
