@@ -951,6 +951,7 @@ const PAGE = String.raw`<!DOCTYPE html>
   <script>
     /* ---- NEW: accounts. Decides which screen to show: welcome, sign up, log in, or the join screen ---- */
     let currentUser = null;
+    const nameColors = {};
     const $ = (id) => document.getElementById(id);
     function showOnly(which) {
       $("welcome").style.display = which === "welcome" ? "flex" : "none";
@@ -2040,7 +2041,6 @@ const PAGE = String.raw`<!DOCTYPE html>
     window.addEventListener("beforeunload", () => { if (ws) ws.close(); });
 
     // ---- color wheel: saved with Remember me, shown to everyone ----
-    const nameColors = {};
     function applyNameColor(el, color) {
       el.classList.remove("goldText");
       el.style.color = "";
